@@ -1,0 +1,374 @@
+//! Runs each program in the interpreter and as a native binary, and requires
+//! the same printed lines and the same runtime error from both.
+//!
+//! These tests need a C compiler. Without one they print a notice and pass.
+
+use sankode_codegen::{compile_program_to_binary, CodegenError};
+use sankode_eval::Interpreter;
+use sankode_lexer::Lexer;
+use sankode_parser::Parser;
+use sankode_semantics::TypeChecker;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ERROR_PREFIX: &str = "निष्पादने दोषः (Runtime error): ";
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    lines: Vec<String>,
+    error: Option<String>,
+}
+
+fn temp_path(suffix: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("sankode_parity_{}_{}{}", std::process::id(), n, suffix))
+}
+
+/// Returns the interpreter's and the native binary's outcomes, or `None`
+/// when this machine has no C compiler.
+fn run_both(source: &str) -> Option<(Outcome, Outcome)> {
+    let tokens = Lexer::new(source).tokenize().expect("lexer");
+    let program = Parser::new(tokens).parse_program().expect("parser");
+    TypeChecker::new().check_program(&program).expect("type checker");
+
+    let mut interpreter = Interpreter::new();
+    interpreter.stdout_capture = Some(Vec::new());
+    interpreter.load_program(&program);
+    let error = interpreter.run_main().err().map(|e| e.to_string());
+    let printed = interpreter.stdout_capture.unwrap();
+    let lines = printed.iter().flat_map(|text| text.split('\n')).map(str::to_string).collect();
+    let interpreted = Outcome { lines, error };
+
+    let exe = temp_path(if cfg!(windows) { "_सङ्कलितम्.exe" } else { "_सङ्कलितम्" });
+    match compile_program_to_binary(&program, &exe) {
+        Ok(()) => {}
+        Err(CodegenError::NoCompiler) => {
+            eprintln!("skipped: no C compiler found");
+            return None;
+        }
+        Err(e) => panic!("native build failed: {}", e),
+    }
+    let output = Command::new(&exe).output().expect("run native binary");
+    let _ = std::fs::remove_file(&exe);
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let error = if output.status.success() {
+        None
+    } else {
+        Some(stderr.trim_end().trim_start_matches(ERROR_PREFIX).to_string())
+    };
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let native = Outcome { lines: stdout.lines().map(str::to_string).collect(), error };
+    Some((interpreted, native))
+}
+
+/// Both runs must succeed and print `expected`.
+fn assert_prints(source: &str, expected: &[&str]) {
+    if let Some((interpreted, native)) = run_both(source) {
+        assert_eq!(interpreted.error, None);
+        assert_eq!(interpreted.lines, expected, "interpreter");
+        assert_eq!(native, interpreted, "native (left) differs from interpreter (right)");
+    }
+}
+
+/// Runs the statements in `मुख्य`; both runs must stop with an error containing `expected`.
+fn assert_fails(statements: &str, expected: &str) {
+    if let Some((interpreted, native)) = run_both(&main_fn(statements)) {
+        let error = interpreted.error.clone().expect("interpreter should fail");
+        assert!(error.contains(expected), "{}", error);
+        assert_eq!(native, interpreted, "native (left) differs from interpreter (right)");
+    }
+}
+
+fn main_fn(statements: &str) -> String {
+    format!("क्रिया मुख्य() -> रिक्त\n{}\nइति\n", statements)
+}
+
+// --- Numbers ---------------------------------------------------------------
+
+#[test]
+fn integer_division_and_remainder_truncate() {
+    assert_prints(
+        &main_fn("मुद्रय(७ / २, \" \", (०-७) / २, \" \", (०-७) % २, \" \", ७.० / २.०)।"),
+        &["३ -३ -१ ३.५०००"],
+    );
+}
+
+#[test]
+fn integer_division_by_zero_is_an_error() {
+    assert_fails("मान श = ०।\nमुद्रय(\"पूर्वम्\")।\nमुद्रय(१० / श)।\nमुद्रय(\"परम्\")।", "Division by zero");
+}
+
+#[test]
+fn integer_remainder_by_zero_is_an_error() {
+    assert_fails("मान श = ०।\nमुद्रय(१० % श)।", "Division by zero");
+}
+
+#[test]
+fn addition_overflow_is_an_error() {
+    assert_fails("मान क = ९२२३३७२०३६८५४७७५८०७।\nमुद्रय(क + १)।", "overflow in addition");
+}
+
+#[test]
+fn subtraction_overflow_is_an_error() {
+    assert_fails("मान क = ०-९२२३३७२०३६८५४७७५८०७।\nमुद्रय(क - २)।", "overflow in subtraction");
+}
+
+#[test]
+fn multiplication_overflow_is_an_error() {
+    assert_fails("मान क = ४२९४९६७२९६।\nमुद्रय(क * (०-क))।", "overflow in multiplication");
+}
+
+#[test]
+fn division_overflow_is_an_error() {
+    assert_fails("मान क = ०-९२२३३७२०३६८५४७७५८०७-१।\nमुद्रय(क / (०-१))।", "overflow in division");
+}
+
+#[test]
+fn negation_overflow_is_an_error() {
+    assert_fails("मान क = ०-९२२३३७२०३६८५४७७५८०७-१।\nमुद्रय(-क)।", "overflow in negation");
+}
+
+#[test]
+fn numbers_print_alike_at_the_extremes() {
+    assert_prints(
+        &main_fn(
+            "मान श = ०.०।\n\
+             मान ल = ०.००००००००००००१।\n\
+             मान विकार्य म = १०.०।\n\
+             मान विकार्य ग = ०।\n\
+             यावत् ग < ८\nम = म * म।\nग = ग + १।\nइति\n\
+             मुद्रय(४२९४९६७२९५ * २१४७४८३६४८)।\n\
+             मुद्रय(ल * १०००००००००००००.०)।\n\
+             मुद्रय(१.० / श, \" \", (०.०-१.०) / श, \" \", श / श)।\n\
+             मुद्रय(सूत्र_दैर्घ्यम्(सूत्र_रूप(म)))।\n\
+             मुद्रय(पूर्णाङ्क(म), \" \", पूर्णाङ्क(श / श), \" \", पूर्णाङ्क(०.०-२.९))।\n\
+             मुद्रय(०.०३१२५, \" \", रेलू(०.०-२.५), \" \", महत्तम(१.५, २.५), \" \", न्यूनतम(१.५, २.५))।",
+        ),
+        &[
+            "९२२३३७२०३४७०७२९२१६०",
+            "१.००००",
+            "inf -inf NaN",
+            "२६२",
+            "९२२३३७२०३६८५४७७५८०७ ० -२",
+            "०.०३१२ ०.०००० २.५००० १.५०००",
+        ],
+    );
+}
+
+// --- Lists and strings -----------------------------------------------------
+
+#[test]
+fn list_literals_hold_exactly_their_elements() {
+    assert_prints(
+        &main_fn(
+            "मान स = [१, २, ३]।\n\
+             मुद्रय(सूची_दैर्घ्यम्(स), \" \", स[०], \" \", स[२])।\n\
+             सूची_संयोजय(स, ४)।\n\
+             स[०] = ९।\n\
+             मुद्रय(स)।\n\
+             मुद्रय([[१, २], [३]])।\n\
+             मुद्रय(सूची_दैर्घ्यम्([]))।",
+        ),
+        &["३ १ ३", "[९, २, ३, ४]", "[[१, २], [३]]", "०"],
+    );
+}
+
+#[test]
+fn reading_past_a_list_is_an_error() {
+    assert_fails("मान स = [१, २, ३]।\nमुद्रय(\"क\", स[७])।", "सूचकः 7, आकारः 3");
+}
+
+#[test]
+fn negative_list_index_is_an_error() {
+    assert_fails("मान स = [१, २, ३]।\nमुद्रय(स[०-१])।", "Negative index");
+}
+
+#[test]
+fn writing_past_a_list_is_an_error() {
+    assert_fails("मान विकार्य स = [१, २, ३]।\nस[३] = ४।\nमुद्रय(\"परम्\")।", "सूचकः 3, आकारः 3");
+}
+
+#[test]
+fn string_character_past_the_end_is_an_error() {
+    assert_fails("मुद्रय(सूत्र_वर्ण(\"कख\", ५))।", "Index out of bounds");
+}
+
+#[test]
+fn text_that_is_not_a_number_is_an_error() {
+    assert_fails("मुद्रय(संख्या_पाठ(\"१२क\"))।", "अमान्या संख्या '१२क'");
+}
+
+#[test]
+fn mixed_type_arithmetic_through_untyped_lists_is_an_error() {
+    assert_fails("मान स = सूची_सृज(१, १.५)।\nमुद्रय(स[०] + १)।", "अमान्या क्रिया");
+}
+
+#[test]
+fn strings_behave_alike() {
+    assert_prints(
+        &main_fn(
+            "मुद्रय(\"क\" + ५, \" \", ५ + \"क\", \" \", \"क\" + १.५)।\n\
+             मुद्रय(\"कखग\"[१])।\n\
+             मुद्रय(सूत्र_अंश(\"कखग\", ०-२, २), \"|\", सूत्र_अंश(\"कखग\", १, ९), \"|\", सूत्र_अंश(\"कखग\", २, १), \"|\")।\n\
+             मुद्रय(सूत्र_रूप(४२), \" \", सूत्र_रूप(१.५), \" \", सूत्र_रूप(सत्यम्))।\n\
+             मुद्रय(संख्या_पाठ(\" -१२.५ \"))।\n\
+             मुद्रय(सूत्र_विभाजय(\"क,ख,,ग\", \",\"))।\n\
+             मुद्रय()।\n\
+             मुद्रय(\"किम्??= \\\"अ\\\"\")।",
+        ),
+        &[
+            "क५ ५क क१.५०००",
+            "ख",
+            "कख|खग||",
+            "४२ १.५००० सत्यम्",
+            "-१२.५०००",
+            "[क, ख, , ग]",
+            "",
+            "किम्??= \"अ\"",
+        ],
+    );
+}
+
+#[test]
+fn joined_numbers_keep_six_decimals() {
+    assert_prints(
+        &main_fn("मुद्रय(सूची_संयोग([१.२३४५६७८, ०.५], \",\"), \" \", सूची_संयोग([१, २], \",\"))।"),
+        &["१.२३४५६८,०.५००००० १,२"],
+    );
+}
+
+// --- Structs ---------------------------------------------------------------
+
+#[test]
+fn struct_fields_can_be_assigned() {
+    assert_prints(
+        "संरचना बिन्दु\nक्ष: अंश६४।\nय: अंश६४।\nइति\n\
+         विधान बिन्दु\n\
+         क्रिया स्थानान्तरय(चलऋण स्व, द: अंश६४) -> रिक्त\nस्व.य = स्व.य + द।\nइति\n\
+         इति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान विकार्य ब = बिन्दु(क्ष: ३.०, य: ४.०)।\n\
+         ब.य = ९.०।\n\
+         ब.स्थानान्तरय(१.०)।\n\
+         मुद्रय(ब.क्ष, \" \", ब.य)।\n\
+         मुद्रय(ब)।\nइति\n",
+        &["३.०००० १०.००००", "बिन्दु(क्ष: ३.००००, य: १०.००००)"],
+    );
+}
+
+#[test]
+fn methods_may_share_a_name_and_pass_self_on() {
+    assert_prints(
+        "संरचना अ\nम: पूर्ण६४।\nइति\n\
+         संरचना आ\nम: पूर्ण६४।\nइति\n\
+         विधान अ\nक्रिया वद(ऋण स्व) -> पूर्ण६४\nप्रति स्व.म।\nइति\n\
+         क्रिया दर्शय(ऋण स्व) -> रिक्त\nमुद्रय(स्व)।\nइति\nइति\n\
+         विधान आ\nक्रिया वद(ऋण स्व, क: पूर्ण६४) -> पूर्ण६४\nप्रति स्व.म + क।\nइति\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान प = अ(म: १)।\nमान द = आ(म: २)।\n\
+         मुद्रय(प.वद(), \" \", द.वद(५))।\n\
+         प.दर्शय()।\nइति\n",
+        &["१ ७", "अ(म: १)"],
+    );
+}
+
+// --- Names, order and control flow -----------------------------------------
+
+#[test]
+fn variables_can_be_redeclared_and_shadowed() {
+    assert_prints(
+        &main_fn(
+            "मान क = १।\nमान क = क + १।\n\
+             यदि सत्यम्\nमान क = क * १०।\nमुद्रय(क)।\nइति\n\
+             मुद्रय(क)।",
+        ),
+        &["२०", "२"],
+    );
+}
+
+#[test]
+fn functions_can_use_top_level_variables() {
+    assert_prints(
+        "मान विकार्य गणक = १।\n\
+         क्रिया वर्धय() -> रिक्त\nगणक = गणक + १।\nइति\n\
+         वर्धय()।\n\
+         क्रिया मुख्य() -> रिक्त\nवर्धय()।\nमुद्रय(गणक)।\nइति\n",
+        &["३"],
+    );
+}
+
+#[test]
+fn operands_and_arguments_run_left_to_right() {
+    assert_prints(
+        "क्रिया वद(क: पूर्ण६४) -> पूर्ण६४\nमुद्रय(\"वद \", क)।\nप्रति क।\nइति\n\
+         क्रिया योग(क: पूर्ण६४, ख: पूर्ण६४) -> पूर्ण६४\nप्रति क * १० + ख।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मुद्रय(योग(वद(१), वद(२)))।\n\
+         मुद्रय(वद(३) - वद(४))।\n\
+         मुद्रय([वद(५), वद(६)])।\n\
+         मान विकार्य ग = ०।\n\
+         यावत् वद(ग) < वद(२)\nग = ग + १।\nइति\n\
+         इति\n",
+        &[
+            "वद १", "वद २", "१२", "वद ३", "वद ४", "-१", "वद ५", "वद ६", "[५, ६]",
+            "वद ०", "वद २", "वद १", "वद २", "वद २", "वद २",
+        ],
+    );
+}
+
+#[test]
+fn user_functions_are_not_replaced_by_undocumented_builtins() {
+    assert_prints(
+        "क्रिया आकार(क: पूर्ण६४) -> पूर्ण६४\nप्रति क + १।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमुद्रय(आकार(४))।\nइति\n",
+        &["५"],
+    );
+}
+
+// --- Files -----------------------------------------------------------------
+
+#[test]
+fn files_round_trip_through_new_directories() {
+    let dir = temp_path("_सञ्चिका");
+    let file = dir.join("अन्तः").join("पाठ.txt");
+    let dir_text = dir.display().to_string().replace('\\', "/");
+    let file_text = file.display().to_string().replace('\\', "/");
+    assert_prints(
+        &main_fn(&format!(
+            "संचिका_लेख(\"{file}\", \"क\\nख\")।\n\
+             मुद्रय(संचिका_पठ(\"{file}\"))।\n\
+             मुद्रय(संचिका_विद्यते(\"{file}\"), \" \", संचिका_विद्यते(\"{dir}\"), \" \", संचिका_विद्यते(\"{dir}/न\"))।",
+            file = file_text,
+            dir = dir_text
+        )),
+        &["क", "ख", "सत्यम् सत्यम् मिथ्या"],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reading_a_missing_file_is_an_error() {
+    let source = main_fn("मुद्रय(संचिका_पठ(\"नास्ति_सञ्चिका.txt\"))।");
+    if let Some((interpreted, native)) = run_both(&source) {
+        // The operating system's own wording follows, and may differ.
+        for outcome in [interpreted, native] {
+            assert!(outcome.error.expect("should fail").contains("संचिका-पठन-दोषः 'नास्ति_सञ्चिका.txt'"));
+            assert!(outcome.lines.is_empty());
+        }
+    }
+}
+
+// --- Compiler diagnostics --------------------------------------------------
+
+#[test]
+fn c_compiler_errors_are_reported() {
+    let exe = temp_path(".exe");
+    match sankode_codegen::compile_to_binary("int main(void) { return missing_name; }", &exe, None) {
+        Err(CodegenError::NoCompiler) => {}
+        Err(e) => assert!(e.to_string().contains("missing_name"), "{}", e),
+        Ok(()) => panic!("invalid C was accepted"),
+    }
+}

@@ -1,5 +1,5 @@
 use sankode_core::{
-    format_f64_devanagari, format_i64_devanagari, BinaryOp, Expr, ExprKind, FunctionDecl, Program,
+    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, Expr, ExprKind, FunctionDecl, Program,
     Statement, StructDecl, TopLevelItem, UnaryOp,
 };
 use std::cell::RefCell;
@@ -54,10 +54,11 @@ impl Value {
             Value::Bool(true) => "सत्यम्".to_string(),
             Value::Bool(false) => "मिथ्या".to_string(),
             Value::Struct { name, fields } => {
-                let mut parts = Vec::new();
-                for (k, v) in fields.borrow().iter() {
-                    parts.push(format!("{}: {}", k, v.display_devanagari()));
-                }
+                let fields = fields.borrow();
+                let mut sorted: Vec<_> = fields.iter().collect();
+                sorted.sort_by_key(|(k, _)| k.as_str());
+                let parts: Vec<String> =
+                    sorted.iter().map(|(k, v)| format!("{}: {}", k, v.display_devanagari())).collect();
                 format!("{}({})", name, parts.join(", "))
             }
             Value::List(list) => {
@@ -433,7 +434,9 @@ impl Interpreter {
             ExprKind::Unary { op, expr } => {
                 let val = self.eval_expr(expr, env)?;
                 match (op, val) {
-                    (UnaryOp::Neg, Value::Integer(n)) => Ok(Value::Integer(-n)),
+                    (UnaryOp::Neg, Value::Integer(n)) => n.checked_neg().map(Value::Integer).ok_or_else(|| {
+                        RuntimeError::IntegerOverflow("ऋणीकरणे अतिप्रवाहः (Integer overflow in negation)".to_string())
+                    }),
                     (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     _ => Err(RuntimeError::TypeMismatch("अमान्या एकपदीय-क्रिया".to_string())),
@@ -692,6 +695,8 @@ impl Interpreter {
                             for item in list_borrow.iter() {
                                 match item {
                                     Value::String(s) => str_items.push(s.clone()),
+                                    // Joined text is how programs save numbers, so floats keep more digits
+                                    Value::Float(f) => str_items.push(format_f64_devanagari_decimals(*f, 6)),
                                     other => str_items.push(other.display_devanagari()),
                                 }
                             }

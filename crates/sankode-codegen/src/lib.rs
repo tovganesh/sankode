@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sankode_core::ast::*;
 use thiserror::Error;
 
@@ -11,6 +12,8 @@ pub enum CodegenError {
     Io(#[from] std::io::Error),
     #[error("Compilation error: {0}")]
     Compile(String),
+    #[error("No C compiler found (tried MSVC cl.exe, GCC and Clang)")]
+    NoCompiler,
     #[error("Codegen error: {0}")]
     General(String),
 }
@@ -30,6 +33,84 @@ pub fn mangle_ident(s: &str) -> String {
 pub struct CodeGenerator {
     current_struct: Option<String>,
     struct_defs: HashMap<String, StructDecl>,
+    /// C names of top-level variables, which every function can see.
+    globals: HashMap<String, String>,
+    /// C names of the local variables in scope, innermost block last.
+    /// Empty while generating top-level statements outside any block.
+    scopes: Vec<HashMap<String, String>>,
+    next_name: usize,
+    pad: String,
+}
+
+/// C name of a user function. `मुख्य` is called from C's own `main`.
+fn function_name(name: &str) -> String {
+    if name == "मुख्य" {
+        "snk_main_entry".to_string()
+    } else {
+        mangle_ident(name)
+    }
+}
+
+fn c_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // Keeps `??=` and the like from being read as C trigraphs.
+            '?' => out.push_str("\\?"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn c_float(f: f64) -> String {
+    if f.is_finite() {
+        format!("{:?}", f) // shortest text that reads back as the same value
+    } else {
+        "HUGE_VAL".to_string()
+    }
+}
+
+/// `(SnkValue[]){a, b}` with its length, as two C arguments.
+fn c_array(items: &[String]) -> String {
+    if items.is_empty() {
+        "0, NULL".to_string()
+    } else {
+        format!("{}, (SnkValue[]){{{}}}", items.len(), items.join(", "))
+    }
+}
+
+fn is_literal(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::DevanagariInteger(..)
+            | ExprKind::DevanagariFloat(..)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BoolLiteral(_)
+    )
+}
+
+fn contains_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
+        ExprKind::Binary { left, right, .. } => contains_call(left) || contains_call(right),
+        ExprKind::Unary { expr, .. } | ExprKind::Borrow { expr, .. } => contains_call(expr),
+        ExprKind::FieldAccess { target, .. } => contains_call(target),
+        ExprKind::Index { target, index } => contains_call(target) || contains_call(index),
+        ExprKind::ArrayLiteral(items) => items.iter().any(contains_call),
+        ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| contains_call(e)),
+        ExprKind::DevanagariInteger(..)
+        | ExprKind::DevanagariFloat(..)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::Identifier(_) => false,
+    }
 }
 
 impl CodeGenerator {
@@ -37,7 +118,37 @@ impl CodeGenerator {
         CodeGenerator {
             current_struct: None,
             struct_defs: HashMap::new(),
+            globals: HashMap::new(),
+            scopes: Vec::new(),
+            next_name: 0,
+            pad: String::new(),
         }
+    }
+
+    fn fresh_name(&mut self, suffix: &str) -> String {
+        self.next_name += 1;
+        format!("_snk{}{}", self.next_name, suffix)
+    }
+
+    /// Declares a local variable. Every declaration gets its own C name, so
+    /// redeclaring or shadowing a Sankode variable is never a C redefinition.
+    fn declare_local(&mut self, name: &str) -> String {
+        let c_name = self.fresh_name(&mangle_ident(name));
+        self.scopes
+            .last_mut()
+            .expect("locals are declared inside a scope")
+            .insert(name.to_string(), c_name.clone());
+        c_name
+    }
+
+    fn variable_name(&self, name: &str) -> String {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .or_else(|| self.globals.get(name))
+            .cloned()
+            .unwrap_or_else(|| mangle_ident(name))
     }
 
     pub fn generate_c(&mut self, program: &Program) -> Result<String, CodegenError> {
@@ -93,6 +204,9 @@ impl CodeGenerator {
             for f in &st.fields {
                 out.push_str(&format!("    SnkValue {};\n", mangle_ident(&f.name)));
             }
+            if st.fields.is_empty() {
+                out.push_str("    char unused; /* C has no empty structs */\n");
+            }
             out.push_str("};\n\n");
         }
 
@@ -102,7 +216,7 @@ impl CodeGenerator {
             let sm = mangle_ident(name);
             let params: Vec<String> = st.fields.iter().map(|f| format!("SnkValue {}", mangle_ident(&f.name))).collect();
             out.push_str(&format!("static inline SnkValue snk_create_{}({}) {{\n", sm, params.join(", ")));
-            out.push_str(&format!("    {}* _s = ({}*)malloc(sizeof({}));\n", sm, sm, sm));
+            out.push_str(&format!("    {}* _s = ({}*)snk_alloc(sizeof({}));\n", sm, sm, sm));
             for f in &st.fields {
                 let fm = mangle_ident(&f.name);
                 out.push_str(&format!("    _s->{} = {};\n", fm, fm));
@@ -114,11 +228,7 @@ impl CodeGenerator {
         // 5. Forward Declarations of Methods & Functions
         out.push_str("/* === Function Declarations === */\n");
         for func in &functions {
-            let fn_name = if func.name == "मुख्य" {
-                "snk_main_entry".to_string()
-            } else {
-                mangle_ident(&func.name)
-            };
+            let fn_name = function_name(&func.name);
             let params: Vec<String> = func.params.iter().map(|p| format!("SnkValue {}", mangle_ident(&p.name))).collect();
             out.push_str(&format!("SnkValue {}({});\n", fn_name, params.join(", ")));
         }
@@ -140,8 +250,32 @@ impl CodeGenerator {
         }
         out.push_str("\n");
 
-        // 6. Field Access Dispatchers
-        out.push_str("/* === Field Access Dispatchers === */\n");
+        // 6. Struct names and printing, with fields in name order
+        out.push_str("/* === Struct Printing === */\n");
+        out.push_str("static const char* const snk_struct_names[] = { \"\"");
+        for name in self.struct_defs.keys() {
+            out.push_str(&format!(", {}", c_string(name)));
+        }
+        out.push_str(" };\n");
+        out.push_str("static void snk_buf_struct(SnkBuf* b, SnkValue v) {\n");
+        out.push_str("    snk_buf_text(b, snk_struct_names[v.type_tag]);\n    snk_buf_text(b, \"(\");\n");
+        out.push_str("    switch (v.type_tag) {\n");
+        for (name, st) in &self.struct_defs {
+            let sm = mangle_ident(name);
+            let mut field_names: Vec<&str> = st.fields.iter().map(|f| f.name.as_str()).collect();
+            field_names.sort();
+            out.push_str(&format!("        case TAG_{}:\n", sm));
+            for (i, field) in field_names.iter().enumerate() {
+                let label = format!("{}{}: ", if i > 0 { ", " } else { "" }, field);
+                out.push_str(&format!("            snk_buf_text(b, {});\n", c_string(&label)));
+                out.push_str(&format!("            snk_buf_value(b, (({}*)v.as.ptr)->{});\n", sm, mangle_ident(field)));
+            }
+            out.push_str("            break;\n");
+        }
+        out.push_str("        default: break;\n    }\n    snk_buf_text(b, \")\");\n}\n\n");
+
+        // 7. Field and Method Dispatchers
+        out.push_str("/* === Field Dispatchers === */\n");
         let mut field_to_structs: HashMap<String, Vec<String>> = HashMap::new();
         for (st_name, st) in &self.struct_defs {
             for f in &st.fields {
@@ -150,58 +284,67 @@ impl CodeGenerator {
         }
         for (fname, st_list) in &field_to_structs {
             let fm = mangle_ident(fname);
-            out.push_str(&format!("static inline SnkValue snk_field_{}(SnkValue target) {{\n", fm));
-            out.push_str("    if (!target.as.ptr) return snk_val_unit();\n");
-            out.push_str("    switch (target.type_tag) {\n");
+            let mut get_cases = String::new();
+            let mut set_cases = String::new();
             for st_name in st_list {
                 let sm = mangle_ident(st_name);
-                out.push_str(&format!("        case TAG_{}: return (({}*)target.as.ptr)->{};\n", sm, sm, fm));
+                get_cases.push_str(&format!("        case TAG_{}: return (({}*)target.as.ptr)->{};\n", sm, sm, fm));
+                set_cases.push_str(&format!("        case TAG_{}: (({}*)target.as.ptr)->{} = value; return;\n", sm, sm, fm));
             }
-            out.push_str("        default: return snk_val_unit();\n");
-            out.push_str("    }\n");
-            out.push_str("}\n\n");
+            let missing = format!(
+                "    if (target.type == SNK_PTR) snk_fail(\"अज्ञातः चरः (Undefined variable) '%s'\", {});\n    snk_type_error(\"संरचनायाः क्षेत्रं न लब्धम् (Expected struct for field access)\");\n",
+                c_string(fname)
+            );
+            out.push_str(&format!(
+                "static inline SnkValue snk_field_{}(SnkValue target) {{\n    switch (target.type_tag) {{\n{}    }}\n{}}}\n\n",
+                fm, get_cases, missing
+            ));
+            out.push_str(&format!(
+                "static inline void snk_set_field_{}(SnkValue target, SnkValue value) {{\n    switch (target.type_tag) {{\n{}    }}\n{}}}\n\n",
+                fm, set_cases, missing
+            ));
         }
 
-        // 7. Method Call Dispatchers
+        // Structs may give the same method name different parameter counts
         out.push_str("/* === Method Call Dispatchers === */\n");
-        let mut method_to_structs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        let mut method_to_structs: HashMap<(String, usize), Vec<String>> = HashMap::new();
         for (st_name, methods) in &impl_methods {
             for m in methods {
                 let param_count = m.params.iter().filter(|p| p.name != "स्व").count();
-                method_to_structs.entry(m.name.clone()).or_default().push((st_name.clone(), param_count));
+                method_to_structs.entry((m.name.clone(), param_count)).or_default().push(st_name.clone());
             }
         }
-        for (mname, st_list) in &method_to_structs {
+        for ((mname, param_count), st_list) in &method_to_structs {
             let mm = mangle_ident(mname);
-            let param_count = st_list[0].1;
-            let mut param_decls = Vec::new();
-            let mut param_names = Vec::new();
-            for i in 0..param_count {
-                param_decls.push(format!("SnkValue a{}", i));
-                param_names.push(format!("a{}", i));
-            }
-            let all_params = if param_decls.is_empty() {
-                "SnkValue target".to_string()
-            } else {
-                format!("SnkValue target, {}", param_decls.join(", "))
-            };
-
-            out.push_str(&format!("static inline SnkValue snk_call_{}({}) {{\n", mm, all_params));
-            out.push_str("    if (!target.as.ptr) return snk_val_unit();\n");
+            let decls: String = (0..*param_count).map(|i| format!(", SnkValue a{}", i)).collect();
+            let args: String = (0..*param_count).map(|i| format!(", a{}", i)).collect();
+            out.push_str(&format!("static inline SnkValue snk_call{}_{}(SnkValue target{}) {{\n", param_count, mm, decls));
             out.push_str("    switch (target.type_tag) {\n");
-            for (st_name, _) in st_list {
+            for st_name in st_list {
                 let sm = mangle_ident(st_name);
-                let call_args = if param_names.is_empty() {
-                    format!("({}*)target.as.ptr", sm)
-                } else {
-                    format!("({}*)target.as.ptr, {}", sm, param_names.join(", "))
-                };
-                out.push_str(&format!("        case TAG_{}: return {}_{}({});\n", sm, sm, mm, call_args));
+                out.push_str(&format!("        case TAG_{}: return {}_{}(({}*)target.as.ptr{});\n", sm, sm, mm, sm, args));
             }
-            out.push_str("        default: return snk_val_unit();\n");
             out.push_str("    }\n");
+            out.push_str(&format!(
+                "    if (target.type == SNK_PTR) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", snk_struct_names[target.type_tag], {});\n",
+                c_string(mname)
+            ));
+            out.push_str("    snk_type_error(\"विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)\");\n");
             out.push_str("}\n\n");
         }
+
+        // Top-level variables are C globals, so functions can use them too
+        out.push_str("/* === Top-level Variables === */\n");
+        for stmt in &top_stmts {
+            if let Statement::VarDecl { name, .. } = stmt {
+                if !self.globals.contains_key(name) {
+                    let c_name = self.fresh_name(&mangle_ident(name));
+                    out.push_str(&format!("static SnkValue {};\n", c_name));
+                    self.globals.insert(name.clone(), c_name);
+                }
+            }
+        }
+        out.push_str("\n");
 
         // 8. Implementations of Functions & Methods
         out.push_str("/* === Function Implementations === */\n");
@@ -259,13 +402,12 @@ int main(int argc, char** argv) {{
     fn gen_function(&mut self, func: &FunctionDecl, parent_struct: Option<&str>) -> Result<String, CodegenError> {
         let prev_struct = self.current_struct.clone();
         self.current_struct = parent_struct.map(|s| s.to_string());
+        let prev_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
 
         let fn_name = if let Some(st) = parent_struct {
             format!("{}_{}", mangle_ident(st), mangle_ident(&func.name))
-        } else if func.name == "मुख्य" {
-            "snk_main_entry".to_string()
         } else {
-            mangle_ident(&func.name)
+            function_name(&func.name)
         };
 
         let mut params = Vec::new();
@@ -274,7 +416,7 @@ int main(int argc, char** argv) {{
                 let st_name = parent_struct.unwrap_or("void");
                 params.push(format!("{}* _self", mangle_ident(st_name)));
             } else {
-                params.push(format!("SnkValue {}", mangle_ident(&p.name)));
+                params.push(format!("SnkValue {}", self.declare_local(&p.name)));
             }
         }
 
@@ -285,191 +427,187 @@ int main(int argc, char** argv) {{
         s.push_str("    return snk_val_unit();\n");
         s.push_str("}\n");
 
+        self.scopes = prev_scopes;
         self.current_struct = prev_struct;
         Ok(s)
     }
 
-    fn gen_stmt(&mut self, stmt: &Statement, indent: usize) -> Result<String, CodegenError> {
-        let pad = "    ".repeat(indent);
+    fn gen_block(&mut self, body: &[Statement], indent: usize) -> Result<String, CodegenError> {
+        self.scopes.push(HashMap::new());
         let mut s = String::new();
-        match stmt {
-            Statement::VarDecl { name, init, .. } => {
-                let mangled = mangle_ident(name);
-                let init_c = self.gen_expr(init)?;
-                s.push_str(&format!("{}SnkValue {} = {};\n", pad, mangled, init_c));
-            }
-            Statement::Assignment { target, value, .. } => {
-                let mangled = mangle_ident(target);
-                let val_c = self.gen_expr(value)?;
-                s.push_str(&format!("{}{} = {};\n", pad, mangled, val_c));
-            }
-            Statement::FieldAssignment { target, field, value, .. } => {
-                let val_c = self.gen_expr(value)?;
-                let field_m = mangle_ident(field);
-                if target == "स्व" {
-                    s.push_str(&format!("{}_self->{} = {};\n", pad, field_m, val_c));
-                } else {
-                    let target_m = mangle_ident(target);
-                    s.push_str(&format!("{}((struct _snk_struct_raw*){}.as.ptr)->fields[{}] = {};\n", pad, target_m, 0, val_c));
-                }
-            }
-            Statement::IndexAssignment { target, index, value, .. } => {
-                let target_c = self.gen_expr(target)?;
-                let idx_c = self.gen_expr(index)?;
-                let val_c = self.gen_expr(value)?;
-                s.push_str(&format!("{}snk_list_set({}, {}, {});\n", pad, target_c, idx_c, val_c));
-            }
-            Statement::If { condition, then_branch, else_branch, .. } => {
-                let cond_c = self.gen_expr(condition)?;
-                s.push_str(&format!("{}if (snk_to_bool({})) {{\n", pad, cond_c));
-                for st in then_branch {
-                    s.push_str(&self.gen_stmt(st, indent + 1)?);
-                }
-                if let Some(eb) = else_branch {
-                    s.push_str(&format!("{}}} else {{\n", pad));
-                    for st in eb {
-                        s.push_str(&self.gen_stmt(st, indent + 1)?);
-                    }
-                }
-                s.push_str(&format!("{}}}\n", pad));
-            }
-            Statement::While { condition, body, .. } => {
-                let cond_c = self.gen_expr(condition)?;
-                s.push_str(&format!("{}while (snk_to_bool({})) {{\n", pad, cond_c));
-                for st in body {
-                    s.push_str(&self.gen_stmt(st, indent + 1)?);
-                }
-                s.push_str(&format!("{}}}\n", pad));
-            }
-            Statement::Return { value, .. } => {
-                if let Some(e) = value {
-                    let val_c = self.gen_expr(e)?;
-                    s.push_str(&format!("{}return {};\n", pad, val_c));
-                } else {
-                    s.push_str(&format!("{}return snk_val_unit();\n", pad));
-                }
-            }
-            Statement::Expr(expr) => {
-                let expr_c = self.gen_expr(expr)?;
-                s.push_str(&format!("{}{};\n", pad, expr_c));
-            }
+        for stmt in body {
+            s.push_str(&self.gen_stmt(stmt, indent)?);
         }
+        self.scopes.pop();
         Ok(s)
     }
 
-    fn gen_expr(&mut self, expr: &Expr) -> Result<String, CodegenError> {
-        match &expr.kind {
-            ExprKind::DevanagariInteger(i, _) => Ok(format!("snk_val_int({}LL)", i)),
-            ExprKind::DevanagariFloat(f, _) => Ok(format!("snk_val_float({:.10})", f)),
-            ExprKind::StringLiteral(s) => {
-                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
-                Ok(format!("snk_val_str(\"{}\")", escaped))
-            }
-            ExprKind::BoolLiteral(b) => Ok(format!("snk_val_bool({})", if *b { "true" } else { "false" })),
-            ExprKind::Identifier(id) => {
-                if id == "स्व" {
-                    Ok("_self".to_string())
+    /// Generates one statement. Expressions may first need some of their parts
+    /// stored in temporaries (see `gen_operands`); those lines go in `pre`.
+    fn gen_stmt(&mut self, stmt: &Statement, indent: usize) -> Result<String, CodegenError> {
+        let pad = "    ".repeat(indent);
+        self.pad = pad.clone();
+        let mut pre = String::new();
+        let line = match stmt {
+            Statement::VarDecl { name, init, .. } => {
+                // The initialiser still sees any earlier variable of this name.
+                let init_c = self.gen_expr(init, &mut pre)?;
+                if self.scopes.is_empty() {
+                    format!("{}{} = {};\n", pad, self.variable_name(name), init_c)
                 } else {
-                    Ok(mangle_ident(id))
+                    format!("{}SnkValue {} = {};\n", pad, self.declare_local(name), init_c)
                 }
             }
-            ExprKind::Binary { left, op, right } => {
-                let l_c = self.gen_expr(left)?;
-                let r_c = self.gen_expr(right)?;
-                let fn_call = match op {
-                    BinaryOp::Add => format!("snk_add({}, {})", l_c, r_c),
-                    BinaryOp::Sub => format!("snk_sub({}, {})", l_c, r_c),
-                    BinaryOp::Mul => format!("snk_mul({}, {})", l_c, r_c),
-                    BinaryOp::Div => format!("snk_div({}, {})", l_c, r_c),
-                    BinaryOp::Mod => format!("snk_mod({}, {})", l_c, r_c),
-                    BinaryOp::Equal => format!("snk_eq({}, {})", l_c, r_c),
-                    BinaryOp::NotEqual => format!("snk_ne({}, {})", l_c, r_c),
-                    BinaryOp::Less => format!("snk_lt({}, {})", l_c, r_c),
-                    BinaryOp::Greater => format!("snk_gt({}, {})", l_c, r_c),
-                    BinaryOp::LessEq => format!("snk_le({}, {})", l_c, r_c),
-                    BinaryOp::GreaterEq => format!("snk_ge({}, {})", l_c, r_c),
+            Statement::Assignment { target, value, .. } => {
+                let val_c = self.gen_expr(value, &mut pre)?;
+                format!("{}{} = {};\n", pad, self.variable_name(target), val_c)
+            }
+            Statement::FieldAssignment { target, field, value, .. } => {
+                let val_c = self.gen_expr(value, &mut pre)?;
+                let field_m = mangle_ident(field);
+                if target == "स्व" {
+                    format!("{}_self->{} = {};\n", pad, field_m, val_c)
+                } else {
+                    format!("{}snk_set_field_{}({}, {});\n", pad, field_m, self.variable_name(target), val_c)
+                }
+            }
+            Statement::IndexAssignment { target, index, value, .. } => {
+                let parts = self.gen_operands(&[&**target, &**index, value], &mut pre)?;
+                format!("{}snk_list_set({});\n", pad, parts.join(", "))
+            }
+            Statement::If { condition, then_branch, else_branch, .. } => {
+                let cond_c = self.gen_expr(condition, &mut pre)?;
+                let mut s = format!("{}if (snk_to_bool({})) {{\n", pad, cond_c);
+                s.push_str(&self.gen_block(then_branch, indent + 1)?);
+                if let Some(eb) = else_branch {
+                    s.push_str(&format!("{}}} else {{\n", pad));
+                    s.push_str(&self.gen_block(eb, indent + 1)?);
+                }
+                s.push_str(&format!("{}}}\n", pad));
+                s
+            }
+            Statement::While { condition, body, .. } => {
+                let mut cond_pre = String::new();
+                self.pad = "    ".repeat(indent + 1);
+                let cond_c = self.gen_expr(condition, &mut cond_pre)?;
+                let mut s = if cond_pre.is_empty() {
+                    format!("{}while (snk_to_bool({})) {{\n", pad, cond_c)
+                } else {
+                    // The temporaries must be recomputed on every iteration.
+                    format!("{}while (1) {{\n{}{}    if (!snk_to_bool({})) break;\n", pad, cond_pre, pad, cond_c)
                 };
-                Ok(fn_call)
+                s.push_str(&self.gen_block(body, indent + 1)?);
+                s.push_str(&format!("{}}}\n", pad));
+                s
+            }
+            Statement::Return { value, .. } => {
+                if let Some(e) = value {
+                    format!("{}return {};\n", pad, self.gen_expr(e, &mut pre)?)
+                } else {
+                    format!("{}return snk_val_unit();\n", pad)
+                }
+            }
+            Statement::Expr(expr) => format!("{}{};\n", pad, self.gen_expr(expr, &mut pre)?),
+        };
+        Ok(pre + &line)
+    }
+
+    /// Generates sibling operands that Sankode evaluates left to right.
+    ///
+    /// C leaves the order of function arguments to the compiler, so when a call
+    /// is involved each operand is first stored in a temporary, in order.
+    fn gen_operands(&mut self, exprs: &[&Expr], pre: &mut String) -> Result<Vec<String>, CodegenError> {
+        let store = exprs.iter().any(|e| contains_call(e))
+            && exprs.iter().filter(|e| !is_literal(e)).count() > 1;
+        let mut out = Vec::new();
+        for e in exprs {
+            let c = self.gen_expr(e, pre)?;
+            if store && !is_literal(e) {
+                let temp = self.fresh_name("t");
+                pre.push_str(&format!("{}SnkValue {} = {};\n", self.pad, temp, c));
+                out.push(temp);
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    fn gen_expr(&mut self, expr: &Expr, pre: &mut String) -> Result<String, CodegenError> {
+        match &expr.kind {
+            ExprKind::DevanagariInteger(i, _) => Ok(format!("snk_val_int({}LL)", i)),
+            ExprKind::DevanagariFloat(f, _) => Ok(format!("snk_val_float({})", c_float(*f))),
+            ExprKind::StringLiteral(s) => Ok(format!("snk_val_str({})", c_string(s))),
+            ExprKind::BoolLiteral(b) => Ok(format!("snk_val_bool({})", if *b { "true" } else { "false" })),
+            ExprKind::Identifier(id) => match &self.current_struct {
+                Some(st) if id == "स्व" => Ok(format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st))),
+                _ => Ok(self.variable_name(id)),
+            },
+            ExprKind::Binary { left, op, right } => {
+                let operands = self.gen_operands(&[&**left, &**right], pre)?;
+                let function = match op {
+                    BinaryOp::Add => "snk_add",
+                    BinaryOp::Sub => "snk_sub",
+                    BinaryOp::Mul => "snk_mul",
+                    BinaryOp::Div => "snk_div",
+                    BinaryOp::Mod => "snk_mod",
+                    BinaryOp::Equal => "snk_eq",
+                    BinaryOp::NotEqual => "snk_ne",
+                    BinaryOp::Less => "snk_lt",
+                    BinaryOp::Greater => "snk_gt",
+                    BinaryOp::LessEq => "snk_le",
+                    BinaryOp::GreaterEq => "snk_ge",
+                };
+                Ok(format!("{}({})", function, operands.join(", ")))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let inner_c = self.gen_expr(inner)?;
+                let inner_c = self.gen_expr(inner, pre)?;
                 match op {
                     UnaryOp::Not => Ok(format!("snk_not({})", inner_c)),
                     UnaryOp::Neg => Ok(format!("snk_neg({})", inner_c)),
                 }
             }
             ExprKind::Call { callee, args } => {
-                let mut arg_strs = Vec::new();
-                for a in args {
-                    arg_strs.push(self.gen_expr(a)?);
-                }
-
-                match callee.as_str() {
-                    "मुद्रय" | "मुद्रण" => Ok(format!("snk_print({}, {})", arg_strs.len(), arg_strs.join(", "))),
-                    "दशमलव" | "अंशाङ्क" => Ok(format!("snk_to_float({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "पूर्णाङ्क" => Ok(format!("snk_val_int(snk_to_i64({}))", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "घाताङ्क" => Ok(format!("snk_exp({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "वर्गमूल" => Ok(format!("snk_sqrt({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "लॉग" => Ok(format!("snk_log({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "रेलू" => Ok(format!("snk_relu({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "महत्तम" => Ok(format!("snk_max({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "न्यूनतम" => Ok(format!("snk_min({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "आकार" | "सूची_दैर्घ्यम्" => Ok(format!("snk_size({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "सूची_सृज" => {
-                        let len_arg = arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_int(0)".to_string());
-                        let def_arg = arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string());
-                        Ok(format!("snk_list_create({}, {})", len_arg, def_arg))
-                    }
-                    "योजय" | "सूची_संयोजय" => Ok(format!("snk_list_append({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "विभाजय" | "सूत्र_विभाजय" => Ok(format!("snk_str_split({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "संयोजय" | "सूची_संयोग" => Ok(format!("snk_list_join({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "खण्ड" | "सूत्र_अंश" => Ok(format!("snk_str_slice({}, {}, {})",
-                        arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()),
-                        arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()),
-                        arg_strs.get(2).cloned().unwrap_or_else(|| "snk_val_unit()".to_string())
-                    )),
-                    "अक्षरम्" | "सूत्र_वर्ण" => Ok(format!("snk_str_char_at({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "दैर्घ्यम्" | "सूत्र_दैर्घ्यम्" => Ok(format!("snk_str_len({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "संख्या" | "संख्या_पाठ" => Ok(format!("snk_str_to_num({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "सूत्रम्" | "सूत्र_रूप" => Ok(format!("snk_to_str({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "संचिका_पठ" => Ok(format!("snk_file_read({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "संचिका_लिख" | "संचिका_लेख" => Ok(format!("snk_file_write({}, {})", arg_strs.get(0).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()), arg_strs.get(1).cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    "संचिका_अस्ति" | "संचिका_विद्यते" => Ok(format!("snk_file_exists({})", arg_strs.first().cloned().unwrap_or_else(|| "snk_val_unit()".to_string()))),
-                    _ => {
-                        let fn_m = mangle_ident(callee);
-                        Ok(format!("{}({})", fn_m, arg_strs.join(", ")))
-                    }
-                }
+                let args_c = self.gen_operands(&args.iter().collect::<Vec<_>>(), pre)?;
+                // The same names, and only those, as the interpreter's built-ins.
+                let function = match callee.as_str() {
+                    "मुद्रय" => return Ok(format!("snk_print({})", c_array(&args_c))),
+                    "अंशाङ्क" => "snk_to_float",
+                    "पूर्णाङ्क" => "snk_to_int",
+                    "घाताङ्क" => "snk_exp",
+                    "वर्गमूल" => "snk_sqrt",
+                    "लॉग" => "snk_log",
+                    "रेलू" => "snk_relu",
+                    "महत्तम" => "snk_max",
+                    "न्यूनतम" => "snk_min",
+                    "सूची_सृज" => "snk_list_create",
+                    "सूची_दैर्घ्यम्" => "snk_list_len",
+                    "सूची_संयोजय" => "snk_list_append",
+                    "सूची_संयोग" => "snk_list_join",
+                    "सूत्र_विभाजय" => "snk_str_split",
+                    "सूत्र_अंश" => "snk_str_slice",
+                    "सूत्र_वर्ण" => "snk_str_char_at",
+                    "सूत्र_दैर्घ्यम्" => "snk_str_len",
+                    "सूत्र_रूप" => "snk_to_str",
+                    "संख्या_पाठ" => "snk_str_to_num",
+                    "संचिका_पठ" => "snk_file_read",
+                    "संचिका_लिख" | "संचिका_लेख" => "snk_file_write",
+                    "संचिका_विद्यते" => "snk_file_exists",
+                    _ => return Ok(format!("{}({})", function_name(callee), args_c.join(", "))),
+                };
+                Ok(format!("{}({})", function, args_c.join(", ")))
             }
             ExprKind::MethodCall { target, method, args } => {
-                let mut arg_strs = Vec::new();
-                for a in args {
-                    arg_strs.push(self.gen_expr(a)?);
+                let on_self = matches!(&target.kind, ExprKind::Identifier(id) if id == "स्व");
+                if let (true, Some(cur_st)) = (on_self, self.current_struct.clone()) {
+                    let mut all_args = vec!["_self".to_string()];
+                    all_args.extend(self.gen_operands(&args.iter().collect::<Vec<_>>(), pre)?);
+                    return Ok(format!("{}_{}({})", mangle_ident(&cur_st), mangle_ident(method), all_args.join(", ")));
                 }
-
-                if let ExprKind::Identifier(id) = &target.kind {
-                    if id == "स्व" {
-                        if let Some(cur_st) = &self.current_struct {
-                            let struct_m = mangle_ident(cur_st);
-                            let method_m = format!("{}_{}", struct_m, mangle_ident(method));
-                            let all_args = if arg_strs.is_empty() {
-                                "_self".to_string()
-                            } else {
-                                format!("_self, {}", arg_strs.join(", "))
-                            };
-                            return Ok(format!("{}({})", method_m, all_args));
-                        }
-                    }
-                }
-
-                let target_c = self.gen_expr(target)?;
-                let method_m = mangle_ident(method);
-                let all_args = if arg_strs.is_empty() {
-                    target_c
-                } else {
-                    format!("{}, {}", target_c, arg_strs.join(", "))
-                };
-                Ok(format!("snk_call_{}({})", method_m, all_args))
+                let mut operands: Vec<&Expr> = vec![&**target];
+                operands.extend(args.iter());
+                let operands_c = self.gen_operands(&operands, pre)?;
+                Ok(format!("snk_call{}_{}({})", args.len(), mangle_ident(method), operands_c.join(", ")))
             }
             ExprKind::FieldAccess { target, field } => {
                 let field_m = mangle_ident(field);
@@ -478,92 +616,95 @@ int main(int argc, char** argv) {{
                         return Ok(format!("_self->{}", field_m));
                     }
                 }
-                let target_c = self.gen_expr(target)?;
+                let target_c = self.gen_expr(target, pre)?;
                 Ok(format!("snk_field_{}({})", field_m, target_c))
             }
             ExprKind::StructInit { name, fields } => {
-                let struct_m = mangle_ident(name);
-                let mut field_map: HashMap<&str, &Expr> = HashMap::new();
-                for (fname, fval) in fields {
-                    field_map.insert(fname.as_str(), fval);
-                }
-                let mut ordered_vals = Vec::new();
-                let decl_field_names: Option<Vec<String>> = self.struct_defs.get(name).map(|st| st.fields.iter().map(|f| f.name.clone()).collect());
-                if let Some(field_names) = decl_field_names {
-                    for decl_f in &field_names {
-                        if let Some(fval) = field_map.get(decl_f.as_str()) {
-                            ordered_vals.push(self.gen_expr(fval)?);
-                        } else {
-                            ordered_vals.push("snk_val_unit()".to_string());
-                        }
-                    }
-                } else {
-                    for (_, fval) in fields {
-                        ordered_vals.push(self.gen_expr(fval)?);
-                    }
-                }
-                Ok(format!("snk_create_{}({})", struct_m, ordered_vals.join(", ")))
+                // Evaluate in the order written, then pass in the order declared.
+                let values = self.gen_operands(&fields.iter().map(|(_, e)| e).collect::<Vec<_>>(), pre)?;
+                let ordered = match self.struct_defs.get(name) {
+                    Some(st) => st
+                        .fields
+                        .iter()
+                        .map(|decl| {
+                            fields
+                                .iter()
+                                .position(|(fname, _)| *fname == decl.name)
+                                .map(|i| values[i].clone())
+                                .unwrap_or_else(|| "snk_val_unit()".to_string())
+                        })
+                        .collect(),
+                    None => values,
+                };
+                Ok(format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
             }
-            ExprKind::Borrow { expr: inner, .. } => {
-                self.gen_expr(inner)
-            }
+            ExprKind::Borrow { expr: inner, .. } => self.gen_expr(inner, pre),
             ExprKind::ArrayLiteral(elements) => {
-                let mut items = Vec::new();
-                for e in elements {
-                    items.push(self.gen_expr(e)?);
-                }
-                let mut s = format!("snk_list_create(snk_val_int({}), snk_val_unit())", items.len());
-                for it in items {
-                    s = format!("snk_list_append({}, {})", s, it);
-                }
-                Ok(s)
+                let items = self.gen_operands(&elements.iter().collect::<Vec<_>>(), pre)?;
+                Ok(format!("snk_list_of({})", c_array(&items)))
             }
             ExprKind::Index { target, index } => {
-                let target_c = self.gen_expr(target)?;
-                let idx_c = self.gen_expr(index)?;
-                Ok(format!("snk_list_get({}, {})", target_c, idx_c))
+                let parts = self.gen_operands(&[&**target, &**index], pre)?;
+                Ok(format!("snk_index_get({})", parts.join(", ")))
             }
         }
     }
 }
 
+/// What a C compiler run came to: built, not installed, or failed with a message.
+enum Attempt {
+    Built,
+    Missing,
+    Failed(String),
+}
+
+fn run_compiler(command: &mut Command) -> Attempt {
+    match command.output() {
+        Err(_) => Attempt::Missing,
+        Ok(out) if out.status.success() => Attempt::Built,
+        Ok(out) => Attempt::Failed(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+    }
+}
+
 pub fn compile_to_binary(c_code: &str, output_exe: &Path, emit_c: Option<&Path>) -> Result<(), CodegenError> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let unique = format!("{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let temp_c = if let Some(p) = emit_c {
         p.to_path_buf()
     } else {
-        std::env::temp_dir().join(format!("sankode_tmp_{}.c", std::process::id()))
+        std::env::temp_dir().join(format!("sankode_tmp_{}.c", unique))
     };
 
     fs::write(&temp_c, c_code)?;
+    let result = try_compilers(&temp_c, output_exe, &unique);
+    if emit_c.is_none() {
+        let _ = fs::remove_file(&temp_c);
+    }
+    result
+}
 
-    let clean_c = || {
-        if emit_c.is_none() {
-            let _ = fs::remove_file(&temp_c);
-        }
-    };
+fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), CodegenError> {
+    let mut first_failure = None;
 
     // Try MSVC cl.exe first on Windows
     #[cfg(target_os = "windows")]
     {
-        // Try cl in PATH
-        let cl_res = Command::new("cl")
-            .arg("/nologo")
-            .arg("/utf-8")
-            .arg("/O2")
-            .arg(&temp_c)
-            .arg(format!("/Fe:{}", output_exe.display()))
-            .output();
+        // Without /Fo, cl leaves its object file in the user's current directory.
+        let temp_obj = std::env::temp_dir().join(format!("sankode_tmp_{}.obj", unique));
+        let temp_bat = std::env::temp_dir().join(format!("sankode_msvc_{}.bat", unique));
 
-        if let Ok(out) = cl_res {
-            if out.status.success() {
-                let obj_path = output_exe.with_extension("obj");
-                let _ = fs::remove_file(obj_path);
-                clean_c();
-                return Ok(());
-            }
-        }
-
-        // Try standard MSVC vcvars64.bat paths
+        // cl in PATH, then the standard vcvars64.bat locations
+        let mut attempt = run_compiler(
+            Command::new("cl")
+                .args(["/nologo", "/utf-8", "/O2"])
+                .arg(format!("/Fo:{}", temp_obj.display()))
+                .arg(format!("/Fe:{}", output_exe.display()))
+                .arg(source),
+        );
         let vcvars_candidates = [
             r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
             r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
@@ -572,67 +713,48 @@ pub fn compile_to_binary(c_code: &str, output_exe: &Path, emit_c: Option<&Path>)
             r"C:\Program Files (x86)\Microsoft Visual Studio\2019\Professional\VC\Auxiliary\Build\vcvars64.bat",
             r"C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
         ];
-
         for vcvars in vcvars_candidates {
+            if !matches!(attempt, Attempt::Missing) {
+                break;
+            }
             if Path::new(vcvars).exists() {
-                let temp_bat = std::env::temp_dir().join(format!("sankode_msvc_{}.bat", std::process::id()));
-                let out_str = output_exe.to_string_lossy().replace('/', "\\");
-                let src_str = temp_c.to_string_lossy().replace('/', "\\");
+                let windows_path = |p: &Path| p.to_string_lossy().replace('/', "\\");
+                // The batch file is UTF-8, so paths may be in Devanagari.
                 let bat_content = format!(
-                    "@echo off\r\ncall \"{}\" >nul 2>&1\r\ncl /nologo /utf-8 /O2 /Fe:\"{}\" \"{}\"\r\nif %errorlevel% neq 0 exit /b %errorlevel%\r\n",
+                    "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\" >nul 2>&1\r\ncl /nologo /utf-8 /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\"\r\nexit /b %errorlevel%\r\n",
                     vcvars,
-                    out_str,
-                    src_str
+                    windows_path(&temp_obj),
+                    windows_path(output_exe),
+                    windows_path(source)
                 );
                 fs::write(&temp_bat, bat_content)?;
-                let bat_str = temp_bat.to_string_lossy().replace('/', "\\");
-                let out = Command::new("cmd").args(["/c", &bat_str]).output()?;
+                attempt = run_compiler(Command::new("cmd").arg("/c").arg(&temp_bat));
                 let _ = fs::remove_file(&temp_bat);
-                if out.status.success() {
-                    let obj_path = output_exe.with_extension("obj");
-                    let _ = fs::remove_file(obj_path);
-                    clean_c();
-                    return Ok(());
-                }
+            }
+        }
+        let _ = fs::remove_file(&temp_obj);
+        match attempt {
+            Attempt::Built => return Ok(()),
+            Attempt::Missing => {}
+            Attempt::Failed(message) => first_failure = Some(message),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = unique;
+
+    for compiler in ["gcc", "clang"] {
+        let mut command = Command::new(compiler);
+        command.args(["-O2", "-std=c99"]).arg(source).arg("-lm").arg("-o").arg(output_exe);
+        match run_compiler(&mut command) {
+            Attempt::Built => return Ok(()),
+            Attempt::Missing => {}
+            Attempt::Failed(message) => {
+                first_failure.get_or_insert(message);
             }
         }
     }
 
-    // Try GCC or Clang
-    let gcc_res = Command::new("gcc")
-        .arg("-O2")
-        .arg("-std=c99")
-        .arg(&temp_c)
-        .arg("-lm")
-        .arg("-o")
-        .arg(output_exe)
-        .output();
-
-    if let Ok(out) = gcc_res {
-        if out.status.success() {
-            clean_c();
-            return Ok(());
-        }
-    }
-
-    let clang_res = Command::new("clang")
-        .arg("-O2")
-        .arg("-std=c99")
-        .arg(&temp_c)
-        .arg("-lm")
-        .arg("-o")
-        .arg(output_exe)
-        .output();
-
-    if let Ok(out) = clang_res {
-        if out.status.success() {
-            clean_c();
-            return Ok(());
-        }
-    }
-
-    clean_c();
-    Err(CodegenError::Compile("No suitable C compiler (MSVC cl.exe, GCC, or Clang) found or compilation failed.".to_string()))
+    Err(first_failure.map_or(CodegenError::NoCompiler, CodegenError::Compile))
 }
 
 pub fn generate_c_source(program: &Program) -> Result<String, CodegenError> {
@@ -646,6 +768,10 @@ pub fn compile_program_to_binary(program: &Program, output_exe: &Path) -> Result
 }
 
 pub const C_RUNTIME: &str = r#"
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -653,9 +779,17 @@ pub const C_RUNTIME: &str = r#"
 #include <stdint.h>
 #include <math.h>
 #include <stdarg.h>
+#include <errno.h>
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
+#define SNK_NORETURN __declspec(noreturn)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define SNK_NORETURN __attribute__((noreturn))
 #endif
 
 typedef enum {
@@ -690,449 +824,567 @@ struct SnkValue {
     } as;
 };
 
+/* Errors: the interpreter's messages, then exit code 1 */
+SNK_NORETURN static void snk_fail(const char* format, ...) {
+    va_list args;
+    fflush(stdout);
+    fputs("निष्पादने दोषः (Runtime error): ", stderr);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+    exit(1);
+}
+
+SNK_NORETURN static void snk_type_error(const char* detail) {
+    snk_fail("अमान्या क्रिया (Type mismatch / Invalid operation): %s", detail);
+}
+
+SNK_NORETURN static void snk_overflow(const char* detail) {
+    snk_fail("अतिप्रवाहः (Integer overflow): %s", detail);
+}
+
+static void* snk_realloc(void* old, size_t size) {
+    void* p = realloc(old, size ? size : 1);
+    if (!p) snk_fail("स्मृतिः अपर्याप्ता (Out of memory)");
+    return p;
+}
+static void* snk_alloc(size_t size) { return snk_realloc(NULL, size); }
+
+/* Values */
 static inline SnkValue snk_val_unit() { SnkValue v; v.type = SNK_UNIT; v.type_tag = 0; v.as.i = 0; return v; }
 static inline SnkValue snk_val_int(int64_t i) { SnkValue v; v.type = SNK_INT; v.type_tag = 0; v.as.i = i; return v; }
 static inline SnkValue snk_val_float(double f) { SnkValue v; v.type = SNK_FLOAT; v.type_tag = 0; v.as.f = f; return v; }
-static inline SnkValue snk_val_bool(bool b) { SnkValue v; v.type = SNK_BOOL; v.type_tag = 0; v.as.b = b; return v; }
-static inline SnkValue snk_val_str(const char* s) {
-    SnkValue v; v.type = SNK_STR; v.type_tag = 0;
-    if (s) {
-        size_t len = strlen(s);
-        v.as.s = (char*)malloc(len + 1);
-        memcpy(v.as.s, s, len + 1);
-    } else {
-        v.as.s = (char*)calloc(1, 1);
-    }
-    return v;
+static inline SnkValue snk_val_bool(bool b) { SnkValue v; v.type = SNK_BOOL; v.type_tag = 0; v.as.i = 0; v.as.b = b; return v; }
+/* Takes ownership of s */
+static inline SnkValue snk_val_own(char* s) { SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = s; return v; }
+static inline SnkValue snk_val_strn(const char* s, size_t len) {
+    char* copy = (char*)snk_alloc(len + 1);
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    return snk_val_own(copy);
 }
+static inline SnkValue snk_val_str(const char* s) { return snk_val_strn(s, strlen(s)); }
 static inline SnkValue snk_val_list(SnkList* l) { SnkValue v; v.type = SNK_LIST; v.type_tag = 0; v.as.list = l; return v; }
 static inline SnkValue snk_val_ptr(void* p, int32_t tag) { SnkValue v; v.type = SNK_PTR; v.type_tag = tag; v.as.ptr = p; return v; }
 
+/* Conditions: only booleans and integers can be true */
 static inline bool snk_to_bool(SnkValue v) {
     if (v.type == SNK_BOOL) return v.as.b;
     if (v.type == SNK_INT) return v.as.i != 0;
-    if (v.type == SNK_FLOAT) return v.as.f != 0.0;
-    if (v.type == SNK_STR) return v.as.s && v.as.s[0] != '\0';
-    if (v.type == SNK_LIST) return v.as.list && v.as.list->len > 0;
-    if (v.type == SNK_PTR) return v.as.ptr != NULL;
     return false;
 }
 
-static inline double snk_to_f64(SnkValue v) {
-    if (v.type == SNK_FLOAT) return v.as.f;
-    if (v.type == SNK_INT) return (double)v.as.i;
-    if (v.type == SNK_BOOL) return v.as.b ? 1.0 : 0.0;
-    return 0.0;
-}
+/* Text building; numbers are written with Devanagari digits */
+typedef struct { char* s; size_t len; size_t cap; } SnkBuf;
 
-static inline int64_t snk_to_i64(SnkValue v) {
-    if (v.type == SNK_INT) return v.as.i;
-    if (v.type == SNK_FLOAT) return (int64_t)v.as.f;
-    if (v.type == SNK_BOOL) return v.as.b ? 1 : 0;
-    return 0;
-}
-
-static inline SnkValue snk_to_float(SnkValue v) {
-    return snk_val_float(snk_to_f64(v));
-}
-
-/* Math intrinsics */
-static inline SnkValue snk_sqrt(SnkValue v) { return snk_val_float(sqrt(snk_to_f64(v))); }
-static inline SnkValue snk_exp(SnkValue v) { return snk_val_float(exp(snk_to_f64(v))); }
-static inline SnkValue snk_log(SnkValue v) { return snk_val_float(log(snk_to_f64(v))); }
-static inline SnkValue snk_relu(SnkValue v) {
-    if (v.type == SNK_FLOAT) return snk_val_float(v.as.f > 0.0 ? v.as.f : 0.0);
-    return snk_val_int(v.as.i > 0 ? v.as.i : 0);
-}
-static inline SnkValue snk_max(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) {
-        double fa = snk_to_f64(a); double fb = snk_to_f64(b);
-        return snk_val_float(fa > fb ? fa : fb);
+static void snk_buf_put(SnkBuf* b, const char* s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2;
+        b->s = (char*)snk_realloc(b->s, b->cap);
     }
-    int64_t ia = snk_to_i64(a); int64_t ib = snk_to_i64(b);
-    return snk_val_int(ia > ib ? ia : ib);
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = '\0';
 }
-static inline SnkValue snk_min(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) {
-        double fa = snk_to_f64(a); double fb = snk_to_f64(b);
-        return snk_val_float(fa < fb ? fa : fb);
+static void snk_buf_text(SnkBuf* b, const char* s) { snk_buf_put(b, s, strlen(s)); }
+
+static void snk_buf_number(SnkBuf* b, const char* ascii) {
+    for (; *ascii; ascii++) {
+        if (*ascii >= '0' && *ascii <= '9') {
+            char digit[3] = { (char)0xE0, (char)0xA5, (char)(0xA6 + (*ascii - '0')) };
+            snk_buf_put(b, digit, 3);
+        } else {
+            snk_buf_put(b, ascii, 1);
+        }
     }
-    int64_t ia = snk_to_i64(a); int64_t ib = snk_to_i64(b);
-    return snk_val_int(ia < ib ? ia : ib);
 }
 
-/* Arithmetic Operations */
-static inline SnkValue snk_add(SnkValue a, SnkValue b) {
-    if (a.type == SNK_STR && b.type == SNK_STR) {
-        size_t la = strlen(a.as.s); size_t lb = strlen(b.as.s);
-        char* ns = (char*)malloc(la + lb + 1);
-        memcpy(ns, a.as.s, la);
-        memcpy(ns + la, b.as.s, lb + 1);
-        SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = ns;
-        return v;
+static void snk_buf_float(SnkBuf* b, double f, int decimals) {
+    char text[400]; /* the largest double has 309 digits before the point */
+    if (isnan(f)) { snk_buf_text(b, "NaN"); return; }
+    if (isinf(f)) { snk_buf_text(b, f > 0 ? "inf" : "-inf"); return; }
+    snprintf(text, sizeof text, "%.*f", decimals, f);
+    snk_buf_number(b, text);
+}
+
+/* Generated from the program's struct declarations */
+static void snk_buf_struct(SnkBuf* b, SnkValue v);
+
+static void snk_buf_value(SnkBuf* b, SnkValue v) {
+    char text[32];
+    switch (v.type) {
+        case SNK_UNIT: snk_buf_text(b, "रिक्त"); break;
+        case SNK_INT:
+            snprintf(text, sizeof text, "%lld", (long long)v.as.i);
+            snk_buf_number(b, text);
+            break;
+        case SNK_FLOAT: snk_buf_float(b, v.as.f, 4); break;
+        case SNK_BOOL: snk_buf_text(b, v.as.b ? "सत्यम्" : "मिथ्या"); break;
+        case SNK_STR: snk_buf_text(b, v.as.s); break;
+        case SNK_LIST:
+            snk_buf_text(b, "[");
+            for (int64_t i = 0; i < v.as.list->len; i++) {
+                if (i > 0) snk_buf_text(b, ", ");
+                snk_buf_value(b, v.as.list->items[i]);
+            }
+            snk_buf_text(b, "]");
+            break;
+        case SNK_PTR: snk_buf_struct(b, v); break;
     }
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) {
-        return snk_val_float(snk_to_f64(a) + snk_to_f64(b));
-    }
-    return snk_val_int(snk_to_i64(a) + snk_to_i64(b));
 }
 
-static inline SnkValue snk_sub(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) {
-        return snk_val_float(snk_to_f64(a) - snk_to_f64(b));
-    }
-    return snk_val_int(snk_to_i64(a) - snk_to_i64(b));
+static inline SnkValue snk_to_str(SnkValue v) {
+    SnkBuf b = {0};
+    if (v.type == SNK_STR) return v;
+    snk_buf_value(&b, v);
+    return snk_val_own(b.s);
 }
 
-static inline SnkValue snk_mul(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) {
-        return snk_val_float(snk_to_f64(a) * snk_to_f64(b));
-    }
-    return snk_val_int(snk_to_i64(a) * snk_to_i64(b));
-}
-
-static inline SnkValue snk_div(SnkValue a, SnkValue b) {
-    double db = snk_to_f64(b);
-    if (db == 0.0) return snk_val_float(0.0);
-    return snk_val_float(snk_to_f64(a) / db);
-}
-
-static inline SnkValue snk_mod(SnkValue a, SnkValue b) {
-    int64_t ib = snk_to_i64(b);
-    if (ib == 0) return snk_val_int(0);
-    return snk_val_int(snk_to_i64(a) % ib);
-}
-
-static inline SnkValue snk_neg(SnkValue a) {
-    if (a.type == SNK_FLOAT) return snk_val_float(-a.as.f);
-    return snk_val_int(-snk_to_i64(a));
-}
-static inline SnkValue snk_not(SnkValue a) { return snk_val_bool(!snk_to_bool(a)); }
-
-/* Comparison Operations */
-static inline SnkValue snk_eq(SnkValue a, SnkValue b) {
-    if (a.type == SNK_STR && b.type == SNK_STR) return snk_val_bool(strcmp(a.as.s, b.as.s) == 0);
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) return snk_val_bool(snk_to_f64(a) == snk_to_f64(b));
-    return snk_val_bool(snk_to_i64(a) == snk_to_i64(b));
-}
-static inline SnkValue snk_ne(SnkValue a, SnkValue b) { return snk_val_bool(!snk_to_bool(snk_eq(a, b))); }
-static inline SnkValue snk_lt(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) return snk_val_bool(snk_to_f64(a) < snk_to_f64(b));
-    return snk_val_bool(snk_to_i64(a) < snk_to_i64(b));
-}
-static inline SnkValue snk_gt(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) return snk_val_bool(snk_to_f64(a) > snk_to_f64(b));
-    return snk_val_bool(snk_to_i64(a) > snk_to_i64(b));
-}
-static inline SnkValue snk_le(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) return snk_val_bool(snk_to_f64(a) <= snk_to_f64(b));
-    return snk_val_bool(snk_to_i64(a) <= snk_to_i64(b));
-}
-static inline SnkValue snk_ge(SnkValue a, SnkValue b) {
-    if (a.type == SNK_FLOAT || b.type == SNK_FLOAT) return snk_val_bool(snk_to_f64(a) >= snk_to_f64(b));
-    return snk_val_bool(snk_to_i64(a) >= snk_to_i64(b));
-}
-
-/* List Operations */
-static inline SnkList* snk_alloc_list(int64_t cap) {
-    SnkList* l = (SnkList*)malloc(sizeof(SnkList));
-    l->cap = cap > 8 ? cap : 8;
-    l->len = 0;
-    l->items = (SnkValue*)malloc(l->cap * sizeof(SnkValue));
-    return l;
-}
-
-static inline SnkValue snk_list_create(SnkValue len_val, SnkValue def_val) {
-    int64_t len = snk_to_i64(len_val);
-    SnkList* l = snk_alloc_list(len + 8);
-    l->len = len;
-    for (int64_t i = 0; i < len; i++) {
-        l->items[i] = def_val;
-    }
-    return snk_val_list(l);
-}
-
-static inline SnkValue snk_list_append(SnkValue lv, SnkValue v) {
-    if (lv.type != SNK_LIST || !lv.as.list) return lv;
-    SnkList* l = lv.as.list;
-    if (l->len >= l->cap) {
-        l->cap *= 2;
-        l->items = (SnkValue*)realloc(l->items, l->cap * sizeof(SnkValue));
-    }
-    l->items[l->len++] = v;
-    return lv;
-}
-
-static inline SnkValue snk_list_get(SnkValue lv, SnkValue idx_val) {
-    if (lv.type != SNK_LIST || !lv.as.list) return snk_val_unit();
-    int64_t idx = snk_to_i64(idx_val);
-    SnkList* l = lv.as.list;
-    if (idx < 0 || idx >= l->len) return snk_val_unit();
-    return l->items[idx];
-}
-
-static inline SnkValue snk_list_set(SnkValue lv, SnkValue idx_val, SnkValue v) {
-    if (lv.type != SNK_LIST || !lv.as.list) return snk_val_unit();
-    int64_t idx = snk_to_i64(idx_val);
-    SnkList* l = lv.as.list;
-    if (idx >= 0 && idx < l->len) {
-        l->items[idx] = v;
-    }
+static inline SnkValue snk_print(int count, const SnkValue* values) {
+    SnkBuf b = {0};
+    for (int i = 0; i < count; i++) snk_buf_value(&b, values[i]);
+    snk_buf_put(&b, "\n", 1);
+    fwrite(b.s, 1, b.len, stdout);
+    free(b.s);
     return snk_val_unit();
 }
 
-static inline SnkValue snk_size(SnkValue v) {
-    if (v.type == SNK_LIST && v.as.list) return snk_val_int(v.as.list->len);
-    if (v.type == SNK_STR && v.as.s) return snk_val_int(strlen(v.as.s));
-    return snk_val_int(0);
+/* Math intrinsics */
+static inline double snk_number(SnkValue v) {
+    if (v.type == SNK_FLOAT) return v.as.f;
+    if (v.type == SNK_INT) return (double)v.as.i;
+    snk_type_error("संख्या अपेक्षिता");
+}
+static inline SnkValue snk_to_float(SnkValue v) { return snk_val_float(snk_number(v)); }
+static inline SnkValue snk_to_int(SnkValue v) {
+    if (v.type == SNK_INT) return v;
+    double f = snk_number(v);
+    if (isnan(f)) return snk_val_int(0);
+    if (f >= 9223372036854775808.0) return snk_val_int(INT64_MAX);
+    if (f <= -9223372036854775808.0) return snk_val_int(INT64_MIN);
+    return snk_val_int((int64_t)f);
+}
+static inline SnkValue snk_sqrt(SnkValue v) { return snk_val_float(sqrt(snk_number(v))); }
+static inline SnkValue snk_exp(SnkValue v) { return snk_val_float(exp(snk_number(v))); }
+static inline SnkValue snk_log(SnkValue v) { return snk_val_float(log(snk_number(v))); }
+static inline SnkValue snk_relu(SnkValue v) { double f = snk_number(v); return snk_val_float(f > 0.0 ? f : 0.0); }
+static inline SnkValue snk_max(SnkValue a, SnkValue b) {
+    double fa = snk_number(a), fb = snk_number(b);
+    return snk_val_float(fa > fb ? fa : fb);
+}
+static inline SnkValue snk_min(SnkValue a, SnkValue b) {
+    double fa = snk_number(a), fb = snk_number(b);
+    return snk_val_float(fa < fb ? fa : fb);
 }
 
-/* UTF-8 Utilities */
-static inline int utf8_char_len(unsigned char c) {
-    if ((c & 0x80) == 0) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
-    return 1;
-}
+/* Arithmetic: integers are checked, and never mix with floats */
+#define SNK_BOTH(t) (a.type == (t) && b.type == (t))
+#define SNK_BAD_OPERANDS "अमान्या क्रिया"
 
-static inline FILE* utf8_fopen(const char* filename, const char* mode) {
-#ifdef _WIN32
-    wchar_t wfn[1024];
-    wchar_t wmode[16];
-    MultiByteToWideChar(CP_UTF8, 0, filename, -1, wfn, 1024);
-    MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, 16);
-    return _wfopen(wfn, wmode);
+static inline bool snk_mul_overflows(int64_t a, int64_t b, int64_t* product) {
+#if defined(__GNUC__) || defined(__clang__)
+    long long wide;
+    bool overflow = __builtin_mul_overflow((long long)a, (long long)b, &wide);
+    *product = wide;
+    return overflow;
+#elif defined(_M_X64)
+    int64_t high;
+    *product = _mul128(a, b, &high);
+    return high != (*product >> 63);
 #else
-    return fopen(filename, mode);
+    if (a != 0 && b != 0) {
+        if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a)
+                  : (b > 0 ? a < INT64_MIN / b : b < INT64_MAX / a)) return true;
+    }
+    *product = a * b;
+    return false;
 #endif
 }
 
-static inline SnkValue snk_str_len(SnkValue sv) {
-    if (sv.type != SNK_STR || !sv.as.s) return snk_val_int(0);
-    const char* s = sv.as.s;
-    int64_t count = 0;
-    while (*s) {
-        int l = utf8_char_len((unsigned char)*s);
-        s += l;
-        count++;
+static inline SnkValue snk_add(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) {
+        if (b.as.i > 0 ? a.as.i > INT64_MAX - b.as.i : a.as.i < INT64_MIN - b.as.i)
+            snk_overflow("योगे अतिप्रवाहः (Integer overflow in addition)");
+        return snk_val_int(a.as.i + b.as.i);
     }
+    if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f + b.as.f);
+    if ((a.type == SNK_STR && (b.type == SNK_STR || b.type == SNK_INT || b.type == SNK_FLOAT)) ||
+        (b.type == SNK_STR && (a.type == SNK_INT || a.type == SNK_FLOAT))) {
+        SnkBuf text = {0};
+        snk_buf_value(&text, a);
+        snk_buf_value(&text, b);
+        return snk_val_own(text.s);
+    }
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+
+static inline SnkValue snk_sub(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) {
+        if (b.as.i > 0 ? a.as.i < INT64_MIN + b.as.i : a.as.i > INT64_MAX + b.as.i)
+            snk_overflow("व्यवकलने अतिप्रवाहः (Integer overflow in subtraction)");
+        return snk_val_int(a.as.i - b.as.i);
+    }
+    if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f - b.as.f);
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+
+static inline SnkValue snk_mul(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) {
+        int64_t product;
+        if (snk_mul_overflows(a.as.i, b.as.i, &product))
+            snk_overflow("गुणने अतिप्रवाहः (Integer overflow in multiplication)");
+        return snk_val_int(product);
+    }
+    if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f * b.as.f);
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+
+static inline SnkValue snk_div(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) {
+        if (b.as.i == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
+        if (a.as.i == INT64_MIN && b.as.i == -1) snk_overflow("भागहारे अतिप्रवाहः (Integer overflow in division)");
+        return snk_val_int(a.as.i / b.as.i);
+    }
+    if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f / b.as.f);
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+
+static inline SnkValue snk_mod(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) {
+        if (b.as.i == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
+        if (a.as.i == INT64_MIN && b.as.i == -1) snk_overflow("शेषे अतिप्रवाहः (Integer overflow in modulo)");
+        return snk_val_int(a.as.i % b.as.i);
+    }
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+
+static inline SnkValue snk_neg(SnkValue a) {
+    if (a.type == SNK_INT) {
+        if (a.as.i == INT64_MIN) snk_overflow("ऋणीकरणे अतिप्रवाहः (Integer overflow in negation)");
+        return snk_val_int(-a.as.i);
+    }
+    if (a.type == SNK_FLOAT) return snk_val_float(-a.as.f);
+    snk_type_error("अमान्या एकपदीय-क्रिया");
+}
+static inline SnkValue snk_not(SnkValue a) {
+    if (a.type == SNK_BOOL) return snk_val_bool(!a.as.b);
+    snk_type_error("अमान्या एकपदीय-क्रिया");
+}
+
+/* Comparison Operations */
+static inline SnkValue snk_eq(SnkValue a, SnkValue b) {
+    if (SNK_BOTH(SNK_INT)) return snk_val_bool(a.as.i == b.as.i);
+    if (SNK_BOTH(SNK_FLOAT)) return snk_val_bool(a.as.f == b.as.f);
+    if (SNK_BOTH(SNK_STR)) return snk_val_bool(strcmp(a.as.s, b.as.s) == 0);
+    if (SNK_BOTH(SNK_BOOL)) return snk_val_bool(a.as.b == b.as.b);
+    snk_type_error(SNK_BAD_OPERANDS);
+}
+static inline SnkValue snk_ne(SnkValue a, SnkValue b) { return snk_val_bool(!snk_eq(a, b).as.b); }
+
+#define SNK_ORDERING(name, op) \
+    static inline SnkValue name(SnkValue a, SnkValue b) { \
+        if (SNK_BOTH(SNK_INT)) return snk_val_bool(a.as.i op b.as.i); \
+        if (SNK_BOTH(SNK_FLOAT)) return snk_val_bool(a.as.f op b.as.f); \
+        snk_type_error(SNK_BAD_OPERANDS); \
+    }
+SNK_ORDERING(snk_lt, <)
+SNK_ORDERING(snk_gt, >)
+SNK_ORDERING(snk_le, <=)
+SNK_ORDERING(snk_ge, >=)
+
+/* List Operations */
+static inline SnkList* snk_alloc_list(int64_t cap) {
+    SnkList* l = (SnkList*)snk_alloc(sizeof(SnkList));
+    l->cap = cap > 8 ? cap : 8;
+    l->len = 0;
+    if ((uint64_t)l->cap > SIZE_MAX / sizeof(SnkValue)) snk_fail("स्मृतिः अपर्याप्ता (Out of memory)");
+    l->items = (SnkValue*)snk_alloc((size_t)l->cap * sizeof(SnkValue));
+    return l;
+}
+
+static inline void snk_list_push(SnkList* l, SnkValue v) {
+    if (l->len >= l->cap) {
+        l->cap *= 2;
+        l->items = (SnkValue*)snk_realloc(l->items, (size_t)l->cap * sizeof(SnkValue));
+    }
+    l->items[l->len++] = v;
+}
+
+static inline SnkValue snk_list_of(int64_t count, const SnkValue* values) {
+    SnkList* l = snk_alloc_list(count);
+    for (int64_t i = 0; i < count; i++) l->items[i] = values[i];
+    l->len = count;
+    return snk_val_list(l);
+}
+
+static inline SnkValue snk_list_create(SnkValue len_val, SnkValue def_val) {
+    if (len_val.type != SNK_INT || len_val.as.i < 0) snk_type_error("आकारः पूर्ण६४ भवेत्");
+    SnkList* l = snk_alloc_list(len_val.as.i);
+    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = def_val;
+    l->len = len_val.as.i;
+    return snk_val_list(l);
+}
+
+static inline SnkList* snk_expect_list(SnkValue v) {
+    if (v.type != SNK_LIST) snk_type_error("सूची अपेक्षिता");
+    return v.as.list;
+}
+
+static inline SnkValue snk_list_append(SnkValue lv, SnkValue v) {
+    snk_list_push(snk_expect_list(lv), v);
+    return snk_val_unit();
+}
+
+static inline SnkValue snk_list_len(SnkValue lv) { return snk_val_int(snk_expect_list(lv)->len); }
+
+static inline int64_t snk_expect_index(SnkValue v) {
+    if (v.type != SNK_INT) snk_type_error("सूचकः पूर्ण६४ भवेत् (Index must be integer)");
+    if (v.as.i < 0) snk_type_error("ऋणात्मकः सूचकः अमान्यः (Negative index invalid)");
+    return v.as.i;
+}
+
+SNK_NORETURN static void snk_list_bounds_error(int64_t idx, int64_t len) {
+    snk_fail("अमान्या क्रिया (Type mismatch / Invalid operation): सूचकातिक्रमः (Index out of bounds): सूचकः %lld, आकारः %lld",
+             (long long)idx, (long long)len);
+}
+
+static inline void snk_list_set(SnkValue lv, SnkValue idx_val, SnkValue v) {
+    int64_t idx = snk_expect_index(idx_val);
+    if (lv.type != SNK_LIST) snk_type_error("लक्ष्यं सूची नास्ति (Target is not a list)");
+    if (idx >= lv.as.list->len) snk_list_bounds_error(idx, lv.as.list->len);
+    lv.as.list->items[idx] = v;
+}
+
+/* UTF-8 Utilities. Program text and file contents are always valid UTF-8. */
+static inline int utf8_char_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if (c < 0xE0) return 2;
+    if (c < 0xF0) return 3;
+    return 4;
+}
+
+static bool snk_utf8_valid(const unsigned char* s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = s[i];
+        unsigned char lo = 0x80, hi = 0xBF; /* allowed range of the second byte */
+        size_t extra;
+        if (c < 0x80) { i++; continue; }
+        else if (c >= 0xC2 && c <= 0xDF) extra = 1;
+        else if (c >= 0xE0 && c <= 0xEF) { extra = 2; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+        else if (c >= 0xF0 && c <= 0xF4) { extra = 3; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+        else return false;
+        if (extra >= n - i) return false;
+        if (s[i + 1] < lo || s[i + 1] > hi) return false;
+        for (size_t k = 2; k <= extra; k++) if ((s[i + k] & 0xC0) != 0x80) return false;
+        i += extra + 1;
+    }
+    return true;
+}
+
+static inline const char* snk_expect_str(SnkValue v) {
+    if (v.type != SNK_STR) snk_type_error("सूत्रम् अपेक्षितम्");
+    return v.as.s;
+}
+
+/* Start of character number idx, or the end of the string if it is shorter */
+static inline const char* snk_str_seek(const char* s, int64_t idx) {
+    while (*s && idx > 0) { s += utf8_char_len((unsigned char)*s); idx--; }
+    return s;
+}
+
+static inline SnkValue snk_str_len(SnkValue sv) {
+    int64_t count = 0;
+    for (const char* s = snk_expect_str(sv); *s; s += utf8_char_len((unsigned char)*s)) count++;
     return snk_val_int(count);
 }
 
+/* detail_format receives the index */
+static inline SnkValue snk_str_char(const char* s, int64_t idx, const char* error_format) {
+    s = snk_str_seek(s, idx);
+    if (!*s) snk_fail(error_format, (long long)idx);
+    return snk_val_strn(s, (size_t)utf8_char_len((unsigned char)*s));
+}
+
 static inline SnkValue snk_str_char_at(SnkValue sv, SnkValue idx_val) {
-    if (sv.type != SNK_STR || !sv.as.s) return snk_val_str("");
-    int64_t idx = snk_to_i64(idx_val);
-    const char* s = sv.as.s;
-    int64_t cur = 0;
-    while (*s) {
-        int l = utf8_char_len((unsigned char)*s);
-        if (cur == idx) {
-            char buf[8] = {0};
-            memcpy(buf, s, l);
-            buf[l] = '\0';
-            return snk_val_str(buf);
-        }
-        s += l;
-        cur++;
+    if (sv.type != SNK_STR || idx_val.type != SNK_INT) snk_type_error("सूत्रं पूर्ण६४ च अपेक्षितौ");
+    if (idx_val.as.i < 0) snk_type_error("ऋणात्मकः सूचकः अमान्यः");
+    return snk_str_char(sv.as.s, idx_val.as.i,
+        "अमान्या क्रिया (Type mismatch / Invalid operation): सूचकातिक्रमः (Index out of bounds): %lld");
+}
+
+static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val) {
+    int64_t idx = snk_expect_index(idx_val);
+    if (target.type == SNK_LIST) {
+        SnkList* l = target.as.list;
+        if (idx >= l->len) snk_list_bounds_error(idx, l->len);
+        return l->items[idx];
     }
-    return snk_val_str("");
+    if (target.type == SNK_STR) {
+        return snk_str_char(target.as.s, idx,
+            "अमान्या क्रिया (Type mismatch / Invalid operation): सूचकातिक्रमः (Index out of bounds): सूचकः %lld");
+    }
+    snk_type_error("सूची वा सूत्रम् अपेक्षितम् (Expected list or string)");
 }
 
 static inline SnkValue snk_str_slice(SnkValue sv, SnkValue s_val, SnkValue e_val) {
-    if (sv.type != SNK_STR || !sv.as.s) return snk_val_str("");
-    int64_t start = snk_to_i64(s_val);
-    int64_t end = snk_to_i64(e_val);
-    const char* s = sv.as.s;
-    const char* p_start = NULL;
-    const char* p_end = NULL;
-    int64_t cur = 0;
-    while (*s) {
-        if (cur == start) p_start = s;
-        if (cur == end) { p_end = s; break; }
-        s += utf8_char_len((unsigned char)*s);
-        cur++;
-    }
-    if (cur == start) p_start = s;
-    if (!p_end) p_end = s;
-    if (!p_start || p_start > p_end) return snk_val_str("");
-    size_t len = p_end - p_start;
-    char* buf = (char*)malloc(len + 1);
-    memcpy(buf, p_start, len);
-    buf[len] = '\0';
-    SnkValue res; res.type = SNK_STR; res.type_tag = 0; res.as.s = buf; return res;
+    if (sv.type != SNK_STR || s_val.type != SNK_INT || e_val.type != SNK_INT) snk_type_error("सूत्रं पूर्ण६४ च अपेक्षितौ");
+    int64_t start = s_val.as.i > 0 ? s_val.as.i : 0;
+    int64_t end = e_val.as.i > 0 ? e_val.as.i : 0;
+    if (end <= start) return snk_val_str("");
+    const char* from = snk_str_seek(sv.as.s, start);
+    const char* to = snk_str_seek(from, end - start);
+    return snk_val_strn(from, (size_t)(to - from));
 }
 
 static inline SnkValue snk_str_split(SnkValue sv, SnkValue dv) {
-    if (sv.type != SNK_STR || !sv.as.s) return snk_list_create(snk_val_int(0), snk_val_unit());
+    if (sv.type != SNK_STR || dv.type != SNK_STR) snk_type_error("सूत्रद्वयम् अपेक्षितम्");
     const char* s = sv.as.s;
-    const char* delim = (dv.type == SNK_STR && dv.as.s) ? dv.as.s : "";
+    const char* delim = dv.as.s;
+    size_t dlen = strlen(delim);
     SnkList* l = snk_alloc_list(16);
-
-    if (strlen(delim) == 0) {
+    if (dlen == 0) {
         while (*s) {
             int cl = utf8_char_len((unsigned char)*s);
-            char ch[8] = {0};
-            memcpy(ch, s, cl);
-            snk_list_append(snk_val_list(l), snk_val_str(ch));
+            snk_list_push(l, snk_val_strn(s, (size_t)cl));
             s += cl;
         }
         return snk_val_list(l);
     }
-
-    size_t dlen = strlen(delim);
-    const char* cur = s;
-    while (1) {
-        const char* next = strstr(cur, delim);
-        if (!next) {
-            snk_list_append(snk_val_list(l), snk_val_str(cur));
-            break;
-        }
-        size_t part_len = next - cur;
-        char* part = (char*)malloc(part_len + 1);
-        memcpy(part, cur, part_len);
-        part[part_len] = '\0';
-        SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = part;
-        snk_list_append(snk_val_list(l), v);
-        cur = next + dlen;
+    const char* next;
+    while ((next = strstr(s, delim)) != NULL) {
+        snk_list_push(l, snk_val_strn(s, (size_t)(next - s)));
+        s = next + dlen;
     }
+    snk_list_push(l, snk_val_str(s));
     return snk_val_list(l);
 }
 
 static inline SnkValue snk_list_join(SnkValue lv, SnkValue dv) {
-    if (lv.type != SNK_LIST || !lv.as.list) return snk_val_str("");
+    if (lv.type != SNK_LIST || dv.type != SNK_STR) snk_type_error("सूची सूत्रं च अपेक्षितौ");
     SnkList* l = lv.as.list;
-    const char* delim = (dv.type == SNK_STR && dv.as.s) ? dv.as.s : "";
-    size_t total = 0;
-    size_t dlen = strlen(delim);
+    SnkBuf b = {0};
+    snk_buf_text(&b, "");
     for (int64_t i = 0; i < l->len; i++) {
-        if (i > 0) total += dlen;
-        if (l->items[i].type == SNK_STR && l->items[i].as.s) {
-            total += strlen(l->items[i].as.s);
-        } else {
-            total += 32;
-        }
+        if (i > 0) snk_buf_text(&b, dv.as.s);
+        /* Joined text is how programs save numbers, so floats keep more digits */
+        if (l->items[i].type == SNK_FLOAT) snk_buf_float(&b, l->items[i].as.f, 6);
+        else snk_buf_value(&b, l->items[i]);
     }
-    char* buf = (char*)malloc(total + 1);
-    buf[0] = '\0';
-    for (int64_t i = 0; i < l->len; i++) {
-        if (i > 0) strcat(buf, delim);
-        if (l->items[i].type == SNK_STR && l->items[i].as.s) {
-            strcat(buf, l->items[i].as.s);
-        } else if (l->items[i].type == SNK_FLOAT) {
-            char fbuf[32]; sprintf(fbuf, "%.6f", l->items[i].as.f);
-            strcat(buf, fbuf);
-        } else if (l->items[i].type == SNK_INT) {
-            char ibuf[32]; sprintf(ibuf, "%lld", (long long)l->items[i].as.i);
-            strcat(buf, ibuf);
-        }
-    }
-    SnkValue res; res.type = SNK_STR; res.type_tag = 0; res.as.s = buf; return res;
+    return snk_val_own(b.s);
 }
 
 static inline SnkValue snk_str_to_num(SnkValue sv) {
-    if (sv.type != SNK_STR || !sv.as.s) return snk_val_float(0.0);
-    const char* s = sv.as.s;
-    char ascii_buf[128];
-    int p = 0;
-    while (*s && p < 120) {
-        if ((unsigned char)s[0] == 0xE0 && (unsigned char)s[1] == 0xA5 && ((unsigned char)s[2] >= 0xA6 && (unsigned char)s[2] <= 0xAF)) {
-            ascii_buf[p++] = '0' + ((unsigned char)s[2] - 0xA6);
-            s += 3;
+    const char* s = snk_expect_str(sv);
+    char* ascii = (char*)snk_alloc(strlen(s) + 1);
+    char* end = ascii;
+    size_t p = 0;
+    double value = 0.0;
+    for (const unsigned char* c = (const unsigned char*)s; *c;) {
+        if (c[0] == 0xE0 && c[1] == 0xA5 && c[2] >= 0xA6 && c[2] <= 0xAF) {
+            ascii[p++] = (char)('0' + (c[2] - 0xA6));
+            c += 3;
         } else {
-            ascii_buf[p++] = *s++;
+            ascii[p++] = (char)*c++;
         }
     }
-    ascii_buf[p] = '\0';
-    return snk_val_float(atof(ascii_buf));
-}
-
-static inline SnkValue snk_to_str(SnkValue v) {
-    char buf[128];
-    if (v.type == SNK_STR) return v;
-    if (v.type == SNK_INT) sprintf(buf, "%lld", (long long)v.as.i);
-    else if (v.type == SNK_FLOAT) sprintf(buf, "%.4f", v.as.f);
-    else if (v.type == SNK_BOOL) sprintf(buf, "%s", v.as.b ? "सत्यम्" : "मिथ्या");
-    else buf[0] = '\0';
-    return snk_val_str(buf);
+    while (p > 0 && strchr(" \t\r\n\v\f", ascii[p - 1])) p--;
+    ascii[p] = '\0';
+    /* strtod also reads hexadecimal and nan(...), which Sankode does not */
+    if (!strpbrk(ascii, "xX(")) value = strtod(ascii, &end);
+    if (end == ascii || *end) snk_fail("पाठन-दोषः (Parse error): अमान्या संख्या '%s'", s);
+    free(ascii);
+    return snk_val_float(value);
 }
 
 /* File I/O */
+#ifdef _WIN32
+static wchar_t* snk_wide(const char* s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t* w = (wchar_t*)snk_alloc((size_t)n * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+static FILE* snk_fopen(const char* path, bool writing) {
+    wchar_t* w = snk_wide(path);
+    FILE* f = _wfopen(w, writing ? L"wb" : L"rb");
+    free(w);
+    return f;
+}
+static bool snk_path_exists(const char* path) {
+    wchar_t* w = snk_wide(path);
+    bool exists = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    free(w);
+    return exists;
+}
+static void snk_make_dir(const char* path) {
+    wchar_t* w = snk_wide(path);
+    CreateDirectoryW(w, NULL);
+    free(w);
+}
+static bool snk_is_separator(char c) { return c == '/' || c == '\\'; }
+#else
+static FILE* snk_fopen(const char* path, bool writing) { return fopen(path, writing ? "wb" : "rb"); }
+static bool snk_path_exists(const char* path) { return access(path, F_OK) == 0; }
+static void snk_make_dir(const char* path) { mkdir(path, 0777); }
+static bool snk_is_separator(char c) { return c == '/'; }
+#endif
+
+SNK_NORETURN static void snk_file_error(const char* action, const char* path, const char* reason) {
+    snk_fail("संचिका-दोषः (File I/O error): %s '%s': %s", action, path, reason);
+}
+
+static inline const char* snk_expect_path(SnkValue v) {
+    if (v.type != SNK_STR) snk_type_error("संचिका-मार्गः सूत्रं भवेत्");
+    return v.as.s;
+}
+
 static inline SnkValue snk_file_read(SnkValue pv) {
-    if (pv.type != SNK_STR || !pv.as.s) return snk_val_str("");
-    FILE* f = utf8_fopen(pv.as.s, "rb");
-    if (!f) return snk_val_str("");
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char* buf = (char*)malloc(sz + 1);
-    fread(buf, 1, sz, f);
-    buf[sz] = '\0';
+    const char* path = snk_expect_path(pv);
+    FILE* f = snk_fopen(path, false);
+    if (!f) snk_file_error("संचिका-पठन-दोषः", path, strerror(errno));
+    SnkBuf b = {0};
+    char chunk[65536];
+    size_t n;
+    snk_buf_text(&b, "");
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) snk_buf_put(&b, chunk, n);
+    if (ferror(f)) snk_file_error("संचिका-पठन-दोषः", path, strerror(errno));
     fclose(f);
-    char* clean = (char*)malloc(sz + 1);
-    int j = 0;
-    for (int i = 0; i < sz; i++) {
-        if (buf[i] != '\r') clean[j++] = buf[i];
+    if (!snk_utf8_valid((const unsigned char*)b.s, b.len))
+        snk_file_error("संचिका-पठन-दोषः", path, "stream did not contain valid UTF-8");
+    /* Read Windows line endings as \n */
+    size_t j = 0;
+    for (size_t i = 0; i < b.len; i++) {
+        if (b.s[i] == '\r' && b.s[i + 1] == '\n') continue;
+        b.s[j++] = b.s[i];
     }
-    clean[j] = '\0';
-    free(buf);
-    SnkValue res; res.type = SNK_STR; res.type_tag = 0; res.as.s = clean; return res;
+    b.s[j] = '\0';
+    return snk_val_own(b.s);
 }
 
 static inline SnkValue snk_file_write(SnkValue pv, SnkValue cv) {
-    if (pv.type != SNK_STR || !pv.as.s) return snk_val_unit();
-    const char* content = (cv.type == SNK_STR && cv.as.s) ? cv.as.s : "";
-    FILE* f = utf8_fopen(pv.as.s, "wb");
-    if (f) {
-        fputs(content, f);
-        fclose(f);
+    const char* path = snk_expect_path(pv);
+    const char* content = snk_to_str(cv).as.s;
+    char* parent = snk_val_str(path).as.s;
+    for (size_t i = 1; parent[i]; i++) {
+        if (snk_is_separator(parent[i])) {
+            char separator = parent[i];
+            parent[i] = '\0';
+            snk_make_dir(parent); /* fails harmlessly if it already exists */
+            parent[i] = separator;
+        }
     }
+    free(parent);
+    FILE* f = snk_fopen(path, true);
+    if (!f) snk_file_error("संचिका-लेखन-दोषः", path, strerror(errno));
+    size_t len = strlen(content);
+    bool written = fwrite(content, 1, len, f) == len;
+    if (fclose(f) != 0 || !written) snk_file_error("संचिका-लेखन-दोषः", path, strerror(errno));
     return snk_val_unit();
 }
 
-static inline SnkValue snk_file_exists(SnkValue pv) {
-    if (pv.type != SNK_STR || !pv.as.s) return snk_val_bool(false);
-    FILE* f = utf8_fopen(pv.as.s, "rb");
-    if (f) { fclose(f); return snk_val_bool(true); }
-    return snk_val_bool(false);
-}
-
-/* Printing with Devanagari numeral transliteration */
-static inline void snk_print_val(SnkValue v) {
-    if (v.type == SNK_STR && v.as.s) {
-        fputs(v.as.s, stdout);
-    } else if (v.type == SNK_INT) {
-        char buf[64]; sprintf(buf, "%lld", (long long)v.as.i);
-        for (int i = 0; buf[i]; i++) {
-            if (buf[i] >= '0' && buf[i] <= '9') {
-                char dev[4] = {(char)0xE0, (char)0xA5, (char)(0xA6 + (buf[i] - '0')), 0};
-                fputs(dev, stdout);
-            } else fputc(buf[i], stdout);
-        }
-    } else if (v.type == SNK_FLOAT) {
-        char buf[64]; sprintf(buf, "%.4f", v.as.f);
-        for (int i = 0; buf[i]; i++) {
-            if (buf[i] >= '0' && buf[i] <= '9') {
-                char dev[4] = {(char)0xE0, (char)0xA5, (char)(0xA6 + (buf[i] - '0')), 0};
-                fputs(dev, stdout);
-            } else fputc(buf[i], stdout);
-        }
-    } else if (v.type == SNK_BOOL) {
-        fputs(v.as.b ? "सत्यम्" : "मिथ्या", stdout);
-    }
-}
-
-static inline SnkValue snk_print(int count, ...) {
-    va_list args;
-    va_start(args, count);
-    for (int i = 0; i < count; i++) {
-        SnkValue v = va_arg(args, SnkValue);
-        snk_print_val(v);
-    }
-    va_end(args);
-    printf("\n");
-    return snk_val_unit();
-}
+static inline SnkValue snk_file_exists(SnkValue pv) { return snk_val_bool(snk_path_exists(snk_expect_path(pv))); }
 "#;
 
 #[cfg(test)]

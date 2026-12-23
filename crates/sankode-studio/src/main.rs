@@ -172,9 +172,15 @@ fn handle_client(mut stream: TcpStream) {
     let method = parts[0];
     let path = parts[1];
 
+    let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+    if let Err((status, reason)) = authorize_request(method, &header_str, port) {
+        send_json(&mut stream, status, &serde_json::json!({ "error": reason }));
+        return;
+    }
+
     if method == "GET" && (path == "/" || path == "/index.html") {
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
             STUDIO_HTML.len(),
             STUDIO_HTML
         );
@@ -226,15 +232,55 @@ fn handle_client(mut stream: TcpStream) {
     }
 }
 
+/// Accepts a request only if it comes from the Studio page itself.
+///
+/// `/api/run` executes programs that can read and write files, so any website
+/// open in the user's browser must be kept away from it:
+/// - `Host` must be this loopback server (stops DNS rebinding);
+/// - `Origin`, which browsers attach to every cross-site POST, must match it;
+/// - a POST must be JSON, which no site can send here without a CORS preflight,
+///   and Studio never answers a preflight.
+fn authorize_request(method: &str, headers: &str, port: u16) -> Result<(), (u16, &'static str)> {
+    let header = |name: &str| {
+        headers.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+
+    let host = header("host").unwrap_or("").to_ascii_lowercase();
+    let is_studio = ["127.0.0.1", "localhost"].iter().any(|name| {
+        // Browsers leave the default port out of `Host`.
+        host == format!("{}:{}", name, port) || (port == 80 && host == *name)
+    });
+    if !is_studio {
+        return Err((403, "Host is not this Studio server"));
+    }
+    if let Some(origin) = header("origin") {
+        if !origin.eq_ignore_ascii_case(&format!("http://{}", host)) {
+            return Err((403, "Cross-origin requests are not allowed"));
+        }
+    }
+    if method == "POST" {
+        let media_type = header("content-type").unwrap_or("").split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
+            return Err((415, "Content-Type must be application/json"));
+        }
+    }
+    Ok(())
+}
+
 fn send_json<T: Serialize>(stream: &mut TcpStream, status: u16, data: &T) {
     let json = serde_json::to_string(data).unwrap_or_default();
     let status_line = match status {
         200 => "200 OK",
         400 => "400 Bad Request",
+        403 => "403 Forbidden",
+        415 => "415 Unsupported Media Type",
         _ => "500 Internal Server Error",
     };
     let response = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
         status_line,
         json.len(),
         json
@@ -391,5 +437,91 @@ fn open_browser(url: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUN_BODY: &str = r#"{"code":"क्रिया मुख्य() -> रिक्त\nमुद्रय(\"चलति\")।\nइति"}"#;
+
+    /// Sends one raw request to a real Studio connection. `{port}` in `headers`
+    /// is replaced by the port the server is listening on.
+    fn request(method: &str, path: &str, headers: &[&str], body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || handle_client(listener.accept().unwrap().0));
+
+        let mut raw = format!("{} {} HTTP/1.1\r\n", method, path);
+        for h in headers {
+            raw.push_str(&h.replace("{port}", &port.to_string()));
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("Content-Length: {}\r\n\r\n{}", body.len(), body));
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        response
+    }
+
+    #[test]
+    fn studio_page_can_run_code() {
+        for host in ["127.0.0.1", "localhost"] {
+            let response = request(
+                "POST",
+                "/api/run",
+                &[
+                    &format!("Host: {}:{{port}}", host),
+                    &format!("Origin: http://{}:{{port}}", host),
+                    "Content-Type: application/json",
+                ],
+                RUN_BODY,
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{}", response);
+            assert!(response.contains("चलति"), "{}", response);
+        }
+    }
+
+    #[test]
+    fn other_sites_cannot_run_code() {
+        for origin in ["https://evil.example", "http://127.0.0.1:1", "null"] {
+            let response = request(
+                "POST",
+                "/api/run",
+                &["Host: 127.0.0.1:{port}", &format!("Origin: {}", origin), "Content-Type: application/json"],
+                RUN_BODY,
+            );
+            assert!(response.starts_with("HTTP/1.1 403"), "{}: {}", origin, response);
+            assert!(!response.contains("चलति"));
+        }
+    }
+
+    #[test]
+    fn requests_browsers_send_without_preflight_cannot_run_code() {
+        let response = request("POST", "/api/run", &["Host: 127.0.0.1:{port}", "Content-Type: text/plain"], RUN_BODY);
+        assert!(response.starts_with("HTTP/1.1 415"), "{}", response);
+    }
+
+    #[test]
+    fn dns_rebinding_host_is_rejected() {
+        let headers = ["Host: evil.example:{port}", "Origin: http://evil.example:{port}", "Content-Type: application/json"];
+        for (method, path) in [("POST", "/api/run"), ("GET", "/")] {
+            let response = request(method, path, &headers, RUN_BODY);
+            assert!(response.starts_with("HTTP/1.1 403"), "{}", response);
+        }
+    }
+
+    #[test]
+    fn responses_are_not_shared_with_other_origins() {
+        let headers = ["Host: 127.0.0.1:{port}", "Content-Type: application/json"];
+        for (method, path) in [("GET", "/"), ("POST", "/api/run")] {
+            let response = request(method, path, &headers, RUN_BODY);
+            assert!(response.starts_with("HTTP/1.1 200"), "{}", response);
+            assert!(!response.to_lowercase().contains("access-control-allow-origin"));
+        }
     }
 }
