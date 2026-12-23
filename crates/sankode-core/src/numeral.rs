@@ -88,7 +88,12 @@ pub fn format_i64_devanagari(mut n: i64) -> String {
 
 /// Formats an f64 float into a Devanagari numeral string
 pub fn format_f64_devanagari(f: f64) -> String {
-    let s = format!("{:.4}", f);
+    format_f64_devanagari_decimals(f, 4)
+}
+
+/// Formats an f64 float into a Devanagari numeral string with the given number of decimals
+pub fn format_f64_devanagari_decimals(f: f64, decimals: usize) -> String {
+    let s = format!("{:.*}", decimals, f);
     let mut result = String::new();
     for c in s.chars() {
         if c.is_ascii_digit() {
