@@ -1,0 +1,451 @@
+% !TeX program = xelatex
+% Build: xelatex sankode.tex (twice). arXiv: select XeLaTeX as the compiler.
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{fontspec}
+\usepackage{booktabs}
+\usepackage[skip=6pt]{caption}
+\usepackage{tabularx}
+\usepackage{fancyvrb}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+
+% Shobhika (OFL) ships with TeX Live and covers Devanagari and Latin.
+\newfontfamily\devfont[Script=Devanagari,Scale=0.9,Extension=.otf,
+  UprightFont=*-Regular,BoldFont=*-Bold]{Shobhika}
+\newcommand{\dn}[1]{{\devfont #1}}
+\newcommand{\code}[1]{\texttt{#1}}
+% The commit used for the results; it contains the backend fixes.
+\newcommand{\sourcecommit}{4afc2d4}
+\DefineVerbatimEnvironment{sankodecode}{Verbatim}
+  {formatcom=\devfont,fontsize=\small,frame=leftline,framesep=3mm,xleftmargin=4mm}
+
+\title{Sankode: A Programming Language and Toolchain\\ with Devanagari Syntax}
+% TODO(author): add affiliation if required.
+\author{V. Ganesh\\ \small\href{mailto:tovganesh@gmail.com}{tovganesh@gmail.com}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+The development of Sankode (\dn{सङ्कोड}), an experimental, statically checked
+programming language whose keywords, numerals and block structure are written in the
+Devanagari script, is presented. Statements are terminated by a danda (\dn{।}) and
+blocks are closed by the word \dn{इति}, thereby avoiding semicolons and curly braces.
+The toolchain, written in Rust, consists of a lexer, a parser, a type checker, a
+simplified ownership and borrow checker, a tree-walking interpreter, and a native
+backend that works by generating C. A scripting front end, a Roman to Devanagari
+phonetic input engine and a small browser based editor are also included. On three
+small workloads the native backend is 4 to 80 times faster than the interpreter; when
+compared to equivalent Python programs it ranges from about 9 times faster to about 1.6
+times slower. On the longer running programs it remains about 4 to 10 times slower than
+hand written C. The interpreter and the native backend are tested against each other
+using a common set of programs. The present implementation has a number of limitations:
+the ownership checker is not sound, the native backend does not reclaim memory, and the
+language is incomplete. These are documented here along with the cases that expose them.
+The complete code is available under the MIT license
+(\url{https://github.com/tovganesh/sankode}).
+\end{abstract}
+
+\noindent\textbf{Key words:} programming languages; Devanagari; Sanskrit; localized
+programming; ownership types; compilers
+
+\section{Introduction}
+
+Programming languages are, almost without exception, written using English keywords and
+the Latin script. For a person who reads and writes primarily in another script, this
+adds one more thing to be learnt before the first useful program can be written. In a
+survey of 840 users of a programming education website, Guo~\cite{guo} reports that
+non-native English speakers face difficulties in reading instructional material, in
+technical communication, and in reading and writing code. Similar barriers are
+discussed by Becker~\cite{becker}.
+
+A number of attempts have been made to address this. Ezhil~\cite{ezhil} is an
+interpreted, procedural language with Tamil keywords, aimed at novice users. The
+Hindawi Programming System~\cite{hindawi} provides equivalents of a number of existing
+languages (such as C, C++ and BASIC) in Hindi and other Indian languages.
+Hedy~\cite{hedy} is a teaching language that has been translated to a large number of
+natural languages. Of particular relevance here is the work of Swidan and
+Hermans~\cite{swidan}, who describe twelve aspects of a programming language that can be
+localized, and note that most efforts stop at keywords while missing aspects such as
+numerals. A few openly available projects also provide Devanagari or Sanskrit
+keywords~\cite{sanskritlang,vakyalang}. Most of these tools are intended for teaching,
+and are either interpreted or translated to an existing high level language.
+
+In this report, an attempt to build a language that uses Devanagari beyond its
+keywords, and which at the same time borrows the ideas of static typing and ownership
+from Rust~\cite{rust}, is described. No claim is made that Sankode is the first language
+to use Devanagari, nor that Sanskrit is inherently better suited for programming, an
+argument that is at times (incorrectly) drawn from the work of Briggs~\cite{briggs} on
+knowledge representation. The aim is rather a practical one: to find out what is
+needed to take such a language from source text to a native binary, and to report what
+works and what does not.
+
+The ensuing Section describes the language. The implementation is described next,
+followed by a few illustrative examples, measurements, and a discussion of the current
+limitations. All of the results correspond to commit \code{\sourcecommit} of the source
+repository.
+
+\section{The Sankode Language}
+
+\subsection{Script and lexical structure}
+
+The following program illustrates the main lexical features of Sankode:
+
+\begin{sankodecode}
+॥ फिबोनाची गणना ॥
+क्रिया फिबोनाची(संख्या: पूर्ण६४) -> पूर्ण६४
+    यदि संख्या <= १
+        प्रति संख्या।
+    इति
+    प्रति फिबोनाची(संख्या - १) + फिबोनाची(संख्या - २)।
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान परिणाम = फिबोनाची(१०)।
+    मुद्रय("फिबोनाची(१०) = ", परिणाम)।
+इति
+\end{sankodecode}
+
+\noindent
+Here \dn{क्रिया} declares a function, \dn{यदि} is a conditional, \dn{प्रति} returns a
+value, \dn{मान} introduces a binding and \dn{मुद्रय} prints its arguments. The main
+design choices are:
+
+\begin{enumerate}
+\item \textbf{Punctuation.} The danda (\dn{।}, U+0964) ends a statement, as it ends a
+sentence in Sanskrit prose. The double danda (\dn{॥}, U+0965) starts a comment.
+\item \textbf{Blocks.} Every block is closed by \dn{इति} (``thus''), a word
+traditionally used to mark the end of a quotation or a text. Indentation carries no
+meaning.
+\item \textbf{Numerals.} Numeric literals use only the digits \dn{०} to \dn{९}, and
+numbers are printed using the same digits.
+\item \textbf{Identifiers.} Identifiers are normalized to Unicode NFKC~\cite{uax15}, so
+that different encodings of the same visible text (for instance a letter with a nukta)
+refer to the same name.
+\end{enumerate}
+
+\noindent
+Mathematical operators, parentheses, brackets, quotation marks and the arrow
+(\code{->}) are retained in their usual form. Table~\ref{tab:kw} lists the keywords.
+Note that six of the twenty reserved words are recognized by the lexer but are not
+handled by the parser as yet.
+
+\begin{table}[ht]
+\centering\small
+\caption{Keywords in Sankode with the nearest equivalents in Rust. The words in the last
+row are reserved but not implemented.}
+\label{tab:kw}
+\begin{tabular}{ll@{\hspace{8mm}}ll@{\hspace{8mm}}ll}
+\toprule
+\dn{क्रिया} & \code{fn} & \dn{यदि} & \code{if} & \dn{ऋण} & \code{\&} \\
+\dn{मान} & \code{let} & \dn{अन्यथा} & \code{else} & \dn{चलऋण} & \code{\&mut} \\
+\dn{विकार्य} & \code{mut} & \dn{यावत्} & \code{while} & \dn{सत्यम्} & \code{true} \\
+\dn{संरचना} & \code{struct} & \dn{प्रति} & \code{return} & \dn{मिथ्या} & \code{false} \\
+\dn{विधान} & \code{impl} & \dn{इति} & end of block & & \\
+\midrule
+\multicolumn{6}{l}{\dn{स्थिर} (\code{const}), \dn{विकल्प} (\code{enum}),
+\dn{गुण} (\code{trait}), \dn{प्रत्येक} (\code{for}), \dn{भङ्ग} (\code{break}),
+\dn{अनुवृत्त} (\code{continue})} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Types and ownership}
+
+The commonly used types are 64-bit integers (\dn{पूर्ण६४}), 64-bit floating point
+numbers (\dn{अंश६४}), booleans (\dn{द्वैध}), strings (\dn{सूत्र}), lists (\dn{सूची}) and
+user defined structures (\dn{संरचना}), to which methods can be attached using
+\dn{विधान}. The type of a local variable is inferred from its initial value. Bindings
+are immutable unless marked \dn{विकार्य}.
+
+Following Rust, scalar values are copied, while strings, lists and structures are
+moved when assigned or passed to a function. A value can be borrowed using \dn{ऋण}, or
+mutably borrowed using \dn{चलऋण}. For instance, the program
+
+\begin{sankodecode}
+मान सूत्र१: सूत्र = "नमस्ते"।
+मान सूत्र२ = सूत्र१।
+मुद्रय(सूत्र१)।
+\end{sankodecode}
+
+\noindent
+is rejected at compile time, as \dn{सूत्र१} is used after its value has been moved to
+\dn{सूत्र२}. Diagnostics are given in Sanskrit along with an English gloss.
+
+\section{Implementation}
+
+Sankode is implemented as a set of eleven Rust crates, comprising about 8,800 lines of
+code including the tests. Figure~\ref{fig:arch} depicts the main components.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\small,node distance=6mm and 7mm,
+  box/.style={draw,rounded corners=1pt,align=center,minimum height=8mm,inner sep=2mm},
+  >={Stealth[length=2mm]}]
+\node[box] (ime) {Phonetic\\input};
+\node[box,right=of ime] (lex) {Lexer};
+\node[box,right=of lex] (par) {Parser};
+\node[box,right=of par] (typ) {Type\\checker};
+\node[box,right=of typ] (own) {Ownership\\checker};
+\node[box,right=of own] (gen) {C generator\\and runtime};
+\node[box,right=of gen] (bin) {Native\\binary};
+\node[box,below=9mm of own] (int) {Tree-walking\\interpreter};
+\draw[->,dashed] (ime)--(lex);
+\draw[->] (lex)--(par);
+\draw[->] (par)--(typ);
+\draw[->] (typ)--(own);
+\draw[->] (own)--(gen);
+\draw[->] (gen)--(bin);
+\draw[->] (own)--(int);
+\draw[->,dashed] (par) |- (int);
+\end{tikzpicture}
+\caption{Main components of the Sankode toolchain. The dashed path from the parser to the
+interpreter is the one taken by Sanskript, which skips the static checks.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Front end.} The parser is a hand written recursive descent parser. As every
+block ends with \dn{इति}, no indentation tracking is needed. The type checker makes
+separate passes to collect structures and function signatures before checking function
+bodies, so that functions can be used before they are defined.
+
+\textbf{Ownership checker.} The checker walks the syntax tree once, in program order,
+and keeps for each variable a record of whether it has been moved, the number of shared
+borrows, and whether it is mutably borrowed. A borrow made within an expression is
+released at the end of the statement, while a borrow bound to a variable is held until
+the end of the function. This is considerably simpler than the analysis in Rust, where
+borrows end at their last use~\cite{nll} and for which formal models
+exist~\cite{rustbelt,oxide}. The consequences of this simplification are discussed later
+in the text.
+
+\textbf{Interpreter.} The interpreter directly evaluates the syntax tree. It checks for
+integer overflow, division by zero and list bounds, and places a limit on the number of
+statements executed. The same interpreter is used by \emph{Sanskript}, a scripting mode
+in which top level statements are allowed and the static checks are skipped.
+
+\textbf{Native backend.} The native backend translates the syntax tree to C and then
+invokes an available C compiler (MSVC, GCC or Clang) with optimizations turned on.
+Devanagari names are mapped to valid C names by encoding each code point in
+hexadecimal. The generated code makes the same run time checks as the interpreter and
+stops with the same error messages. As C does not specify the order in which the arguments
+of a function are evaluated, these are stored in temporary variables whenever a call is
+involved, so that evaluation is always from left to right. In the present version the types known to the checker are not used during
+code generation; every value is represented by a 16 byte tagged structure and every
+operation is a call that inspects these tags. This keeps the generator small, but, as
+will be seen, limits the performance.
+
+\textbf{Input and editing.} As most keyboards do not have Devanagari keys, a phonetic
+input engine is provided which converts Roman text to Devanagari, for example
+\code{kriya} to \dn{क्रिया} and \code{10|} to \dn{१०।}. Common keywords are matched as
+whole words, and the remaining text is converted syllable by syllable. The engine can
+be used from the command line, or from Sankode Studio, a browser based editor that is
+served locally.
+
+\section{Illustrative Examples}
+
+The following fragment shows a structure with a method that modifies it:
+
+\begin{sankodecode}
+संरचना बिन्दु
+    क्ष: अंश६४।
+    य: अंश६४।
+इति
+
+विधान बिन्दु
+    क्रिया स्थानान्तरय(चलऋण स्व, अक्ष: अंश६४, अय: अंश६४) -> रिक्त
+        स्व.क्ष = स्व.क्ष + अक्ष।
+        स्व.य = स्व.य + अय।
+    इति
+इति
+\end{sankodecode}
+
+To exercise the language on somewhat larger programs, two character level language
+models over a short Sanskrit text (3,391 characters from
+\emph{Abhijñānaśākuntalam}, supplied with the source) were written in Sankode, along
+with equivalent programs in Python and C:
+
+\begin{enumerate}
+\item \textbf{Bigram model.} Counts character pairs, applies add-one smoothing, writes
+the resulting weights to a file, reads them back, and generates text by sampling.
+\item \textbf{Two layer network.} Evaluates a network with 32 hidden ReLU units (3,542
+parameters) and generates text by sampling. Only inference is carried out in Sankode;
+the weights are read from a file supplied with the source.
+\end{enumerate}
+
+\noindent
+Note that these are small test programs, and are not meant to be useful language models.
+The loss is computed on the same text that the bigram model is built from, and hence
+serves only as a check that the different implementations agree.
+
+\section{Results}
+
+\subsection{Performance}
+
+Table~\ref{tab:perf} lists the wall clock time for the complete process, including start
+up. The measurements were made on a laptop with an Intel Core i9-13900H processor and
+32~GB of memory running Windows~11, with MSVC 19.44 (\code{/O2}) for both the generated
+and the hand written C, and Python 3.14. Each entry is the median of 3 to 31 runs after
+one discarded run. Individual runs were within 10\% of the median for the programs that
+took more than 400~ms, but differed by up to about 45\% for the shorter ones. An empty
+Python program takes about 28~ms on this machine, which is a sizeable part of the shorter
+Python timings. The data files were stored with Unix line
+endings, as the C program for the network does not read them otherwise.
+
+\begin{table}[ht]
+\centering\small
+\caption{Median wall clock time in milliseconds. The interpreter was not timed for
+Fibonacci(35), as this exceeds its limit on the number of statements.}
+\label{tab:perf}
+\begin{tabular}{lrrrr}
+\toprule
+Program & Interpreter & Native & Python & C \\
+\midrule
+Fibonacci(27), recursive & 1312 & 16 & 54 & 8 \\
+Fibonacci(35), recursive & --- & 468 & 1380 & 49 \\
+Bigram model & 408 & 113 & 72 & 32 \\
+Two layer network & 537 & 50 & 468 & 12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The native backend is 4 to 80 times faster than the interpreter. It is about 9 times
+faster than Python for the network, which is dominated by arithmetic in nested loops, and
+about 3 times faster for Fibonacci(35). For the bigram model, however, it is about 1.6
+times slower than Python. This program mostly manipulates strings, and in the present
+runtime accessing the $n$th character of a string requires a scan from the beginning
+followed by an allocation. This is the likely cause, though the program has not been
+profiled. When compared to hand written C the native backend is about 4 to 10 times slower
+on the three longer programs, which is not surprising given that the types are not used
+during code generation.
+
+\subsection{Agreement between implementations}
+
+For the two layer network all four implementations report the same loss (2.5655) and
+generate identical text. For the bigram model all four report a loss of 2.7623, and again
+generate identical text for each of the three prompts.
+
+In an earlier version this was not so. The interpreter wrote floating point numbers to a
+file with four decimal places while the others used six, and this was sufficient to change
+the text generated for one of the prompts. This prompted a closer look at the two backends
+using a set of small programs written for this purpose, and a number of further
+differences were found in the native backend. For instance, the division of two integers gave a
+fraction, integer overflow and out of bounds access to a list were silently ignored, a
+list literal was created with twice its length, and assigning to a field of a structure
+did not compile. Function arguments were also evaluated from right to left when compiled
+using MSVC, as the order had been left to the C compiler.
+
+These differences have since been corrected. The programs that exposed them are now part of the
+test suite: 26 programs are run through the interpreter and as native binaries, and the
+printed output and the error message, if any, are required to match (except for the
+wording of file errors, which comes from the operating system). The eight
+Sankode (\code{.}\dn{सङ्}) example programs supplied with the source also compile to native
+code and print the same output with both. Note that such tests can show the presence of
+differences but not their absence, and that only MSVC was available for these runs; GCC and
+Clang have not been tested. One difference is known to remain: a function that calls itself
+to a depth of 1,000 works in native code, but exhausts the stack of the interpreter.
+
+\section{Limitations}
+
+The static checks in Sankode should presently be seen as a help in finding mistakes, and
+not as a guarantee of memory safety. The main limitations are as follows.
+
+\textbf{The ownership checker is unsound.} The following are accepted, though each would
+be rejected by Rust: moving a value in the body of a loop, so that it is moved again in
+the next iteration; moving a value while it is borrowed; and returning a reference to a
+local variable. None of these leads to a memory error at present, but only since the
+interpreter uses reference counting and the native backend never frees memory.
+
+\textbf{It is also overly strict.} A variable remains borrowed even after the block in
+which the borrow was made has ended. Further, the result of a user defined function is
+treated as a value to be moved even when it is an integer, as the ownership checker does
+not have access to the inferred types. Assigning through a mutable reference to a scalar
+is not supported.
+
+\textbf{The native backend does not reclaim memory.} A loop that creates 200,000 lists
+of 100 elements each, with only one in use at a time, reached 320~MB in native code as
+against 7~MB in the interpreter. Hence, though there are no garbage collection pauses,
+long running programs are not practical as yet. Freeing a value when its owner goes out
+of scope would address this, but can be done safely only after the ownership checker
+is made sound.
+
+\textbf{The language is incomplete.} Apart from the reserved words in
+Table~\ref{tab:kw}, there are no logical operators (and, or, not), and no modules. The
+smaller integer types are recognized by name but cannot be initialized from a literal. A
+function that does not return a value on all paths is accepted, and the elements of a list
+can be modified even when the list is bound without \dn{विकार्य}.
+
+\textbf{Script handling needs more care.} Latin identifiers are accepted by the lexer, so
+that the use of Devanagari is a convention and is not enforced. On the other hand, the
+zero width joiner and non-joiner, which are used to control the shape of conjuncts and
+for which the Unicode standard gives specific guidance~\cite{uax31}, are rejected within
+identifiers. Strings are measured and indexed by code points, and hence a syllable such
+as \dn{क्षि} has a length of four.
+
+\textbf{No user study has been carried out.} Whether a language such as this in fact
+makes programming easier for those who read Devanagari is an open question. The keywords
+are Sanskrit words, some of which may be unfamiliar to speakers of modern Indian
+languages.
+
+\section{Concluding Remarks}
+
+This report describes the development and open availability of Sankode, a programming
+language with Devanagari keywords, numerals and punctuation, along with its interpreter,
+native backend and input tools. It is shown that such a language can be taken from
+source text to a native binary with a fairly small amount of code, and that the danda and
+\dn{इति} are workable replacements for the semicolon and the curly brace. The
+measurements also indicate where the present implementation falls short. The immediate
+tasks are to base the ownership checker on control flow, and to then use the
+type and ownership information for generating better C code and for reclaiming memory. A
+study with actual users would be needed to evaluate the usefulness of the language itself.
+
+The complete code is available at \url{https://github.com/tovganesh/sankode} under the
+MIT license. The author hopes that others interested in programming in Indian languages
+will contribute towards its further development.
+
+% TODO(author): confirm this statement is accurate and complete before submission.
+\section*{Acknowledgments}
+The initial code was generated from the concept provided by the author using Antigravity
+(Google), an AI based development tool. A second generative AI tool (Claude, Anthropic) was used in reviewing the source code, in
+correcting the native backend, in writing the test programs and carrying out the measurements reported here, and in drafting the
+text. The author takes full responsibility for the contents.
+
+\begin{thebibliography}{99}\small
+\bibitem{guo} Guo, P. J. Non-Native English Speakers Learning Computer Programming:
+Barriers, Desires, and Design Opportunities. In \emph{Proc. CHI Conference on Human
+Factors in Computing Systems}, 2018. doi:10.1145/3173574.3173970.
+\bibitem{becker} Becker, B. A. Parlez-vous Java? Bonjour La Monde != Hello World:
+Barriers to Programming Language Acquisition for Non-Native English Speakers. In
+\emph{Proc. 30th Annual Workshop of the Psychology of Programming Interest Group
+(PPIG)}, 2019.
+\bibitem{ezhil} Annamalai, M. Ezhil: A Tamil Programming Language. arXiv:0907.4960, 2009.
+\bibitem{hindawi} Hindawi Programming System. \url{https://hindawiai.github.io/}.
+\bibitem{hedy} Hermans, F. Hedy: A Gradual Language for Programming Education. In
+\emph{Proc. ACM Conference on International Computing Education Research (ICER)}, 2020.
+\bibitem{swidan} Swidan, A.; Hermans, F. A Framework for the Localization of Programming
+Languages. In \emph{Proc. ACM SIGPLAN International Symposium on SPLASH-E}, 2023.
+\bibitem{sanskritlang} Sanskrit Programming Language.
+\url{https://sh20raj.github.io/sanskrit}.
+\bibitem{vakyalang} VakyaLang.
+\url{https://dev.to/rajmitra/vakyalang-a-real-programming-language-where-sanskrit-is-the-code-30mj}.
+\bibitem{rust} The Rust Programming Language. \url{https://www.rust-lang.org/}.
+\bibitem{briggs} Briggs, R. Knowledge Representation in Sanskrit and Artificial
+Intelligence. \emph{AI Magazine} 1985, 6(1), 32.
+\bibitem{uax15} Unicode Standard Annex \#15: Unicode Normalization Forms.
+\url{https://www.unicode.org/reports/tr15/}.
+\bibitem{nll} Rust RFC 2094: Non-Lexical Lifetimes.
+\url{https://rust-lang.github.io/rfcs/2094-nll.html}.
+\bibitem{rustbelt} Jung, R.; Jourdan, J.-H.; Krebbers, R.; Dreyer, D. RustBelt: Securing
+the Foundations of the Rust Programming Language. \emph{Proc. ACM Program. Lang.} 2018, 2
+(POPL), Article 66. doi:10.1145/3158154.
+\bibitem{oxide} Weiss, A.; Gierczak, O.; Patterson, D.; Ahmed, A. Oxide: The Essence of
+Rust. arXiv:1903.00982, 2021.
+\bibitem{uax31} Unicode Standard Annex \#31: Unicode Identifiers and Syntax.
+\url{https://www.unicode.org/reports/tr31/}.
+\end{thebibliography}
+
+\end{document}
