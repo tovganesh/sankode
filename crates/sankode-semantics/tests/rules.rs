@@ -1,0 +1,177 @@
+//! Rules the type checker enforces, each tried on a small program.
+
+use sankode_lexer::Lexer;
+use sankode_parser::Parser;
+use sankode_semantics::{TypeChecker, TypeError};
+
+fn check(source: &str) -> Result<(), TypeError> {
+    let tokens = Lexer::new(source).tokenize().expect("lexer");
+    let program = Parser::new(tokens).parse_program().expect("parser");
+    TypeChecker::new().check_program(&program)
+}
+
+fn check_main(statements: &str) -> Result<(), TypeError> {
+    check(&format!("क्रिया मुख्य() -> रिक्त\n{}\nइति\n", statements))
+}
+
+// --- Returning on every path -------------------------------------------------
+
+fn check_integer_function(body: &str) -> Result<(), TypeError> {
+    check(&format!("क्रिया फलम्(क: पूर्ण६४) -> पूर्ण६४\n{}\nइति\n", body))
+}
+
+fn assert_missing_return(result: Result<(), TypeError>, function: &str) {
+    match result {
+        Err(TypeError::MissingReturn { name, .. }) => assert_eq!(name, function),
+        other => panic!("expected MissingReturn, got {:?}", other),
+    }
+}
+
+#[test]
+fn function_that_may_end_without_returning_is_rejected() {
+    for body in [
+        "मुद्रय(क)।",
+        "यदि क > ०\nप्रति १।\nइति",
+        "यदि क > ०\nप्रति १।\nअन्यथा\nमुद्रय(क)।\nइति",
+        "यावत् क > ०\nप्रति १।\nइति",
+    ] {
+        assert_missing_return(check_integer_function(body), "फलम्");
+    }
+}
+
+#[test]
+fn method_that_may_end_without_returning_is_rejected() {
+    let source = "संरचना पेटी\nमूल्यम्: पूर्ण६४।\nइति\n\
+                  विधान पेटी\nक्रिया पश्य(स्व) -> पूर्ण६४\nमुद्रय(स्व.मूल्यम्)।\nइति\nइति\n";
+    assert_missing_return(check(source), "पश्य");
+}
+
+#[test]
+fn function_that_always_returns_is_accepted() {
+    for body in [
+        "प्रति १।",
+        "यदि क > ०\nप्रति १।\nइति\nप्रति २।",
+        "यदि क > ०\nप्रति १।\nअन्यथा\nप्रति २।\nइति",
+        // Nothing leaves this loop except a return.
+        "यावत् सत्यम्\nयदि क > ०\nप्रति १।\nइति\nइति",
+    ] {
+        assert_eq!(check_integer_function(body), Ok(()), "{}", body);
+    }
+}
+
+#[test]
+fn function_returning_nothing_needs_no_return() {
+    assert_eq!(check_main("मुद्रय(१)।"), Ok(()));
+}
+
+// --- Changing lists ----------------------------------------------------------
+
+const BOX: &str = "संरचना पेटी\nसूचिका: सूची।\nइति\n";
+
+fn assert_immutable(result: Result<(), TypeError>, variable: &str) {
+    match result {
+        Err(TypeError::CannotMutateImmutable { name, .. }) => assert_eq!(name, variable),
+        other => panic!("expected CannotMutateImmutable, got {:?}", other),
+    }
+}
+
+#[test]
+fn list_bound_without_vikarya_cannot_change() {
+    for change in ["स[०] = ९।", "सूची_संयोजय(स, ३)।", "सूची_संयोजय(ऋण स, ३)।", "सूची_संयोजय(चलऋण स, ३)।"] {
+        assert_immutable(check_main(&format!("मान स = [१, २]।\n{}", change)), "स");
+    }
+    assert_immutable(check_main("मान स = [[१], [२]]।\nस[०][०] = ९।"), "स");
+}
+
+#[test]
+fn list_inside_an_immutable_structure_cannot_change() {
+    for change in ["प.सूचिका[०] = ९।", "सूची_संयोजय(प.सूचिका, ३)।", "मान र = चलऋण प.सूचिका।"] {
+        let source = format!("{}क्रिया मुख्य() -> रिक्त\nमान प = पेटी(सूचिका: [१])।\n{}\nइति\n", BOX, change);
+        assert_immutable(check(&source), "प");
+    }
+    let method = format!("{}विधान पेटी\nक्रिया योजय(स्व) -> रिक्त\nसूची_संयोजय(स्व.सूचिका, ३)।\nइति\nइति\n", BOX);
+    assert_immutable(check(&method), "स्व");
+}
+
+#[test]
+fn list_received_by_value_or_shared_reference_cannot_change() {
+    for kind in ["सूची", "ऋण सूची"] {
+        let source = format!("क्रिया पूरय(स: {}) -> रिक्त\nसूची_संयोजय(स, ३)।\nइति\n", kind);
+        assert_immutable(check(&source), "स");
+    }
+    assert_immutable(check_main("मान क = [१]।\nमान विकार्य र = ऋण क।\nसूची_संयोजय(र, २)।"), "र");
+}
+
+#[test]
+fn mutable_list_can_change() {
+    let statements = "मान विकार्य स = [[१], [२]]।\nस[०][०] = ९।\nसूची_संयोजय(स, [३])।\nसूची_संयोजय(स[०], ३)।";
+    assert_eq!(check_main(statements), Ok(()));
+    let method = format!("{}विधान पेटी\nक्रिया योजय(चलऋण स्व) -> रिक्त\nसूची_संयोजय(स्व.सूचिका, ३)।\nस्व.सूचिका[०] = १।\nइति\nइति\n", BOX);
+    assert_eq!(check(&method), Ok(()));
+}
+
+#[test]
+fn list_can_change_through_a_mutable_reference() {
+    let source = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nस[०] = स[१] + सूची_दैर्घ्यम्(स)।\nसूची_संयोजय(स, ३)।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमान विकार्य क = [१, २]।\nपूरय(चलऋण क)।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+#[test]
+fn structure_can_change_through_a_mutable_reference() {
+    let source = "संरचना गणक\nमानम्: पूर्ण६४।\nइति\n\
+                  क्रिया वर्धय(ग: चलऋण गणक) -> रिक्त\nग.मानम् = ग.मानम् + १।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+// --- Literals for the smaller integer types ----------------------------------
+
+fn assert_out_of_range(result: Result<(), TypeError>, literal: &str, expected_type: &str) {
+    match result {
+        Err(TypeError::LiteralOutOfRange { value, ty, .. }) => {
+            assert_eq!((value.as_str(), ty.as_str()), (literal, expected_type))
+        }
+        other => panic!("expected LiteralOutOfRange, got {:?}", other),
+    }
+}
+
+#[test]
+fn integer_literals_take_the_declared_integer_type() {
+    let limits = [
+        ("पूर्ण८", "-१२८", "१२७"),
+        ("पूर्ण१६", "-३२७६८", "३२७६७"),
+        ("पूर्ण३२", "-२१४७४८३६४८", "२१४७४८३६४७"),
+        ("अपू८", "०", "२५५"),
+        ("अपू१६", "०", "६५५३५"),
+        ("अपू३२", "०", "४२९४९६७२९५"),
+        ("अपू६४", "०", "९२२३३७२०३६८५४७७५८०७"),
+    ];
+    for (ty, low, high) in limits {
+        assert_eq!(check_main(&format!("मान क: {} = {}।\nमान ख: {} = {}।", ty, low, ty, high)), Ok(()), "{}", ty);
+    }
+}
+
+#[test]
+fn integer_literals_outside_the_declared_type_are_rejected() {
+    for (ty, value) in [("पूर्ण८", "१२८"), ("पूर्ण८", "-१२९"), ("पूर्ण३२", "२१४७४८३६४८"), ("अपू८", "२५६"), ("अपू६४", "-१")] {
+        assert_out_of_range(check_main(&format!("मान क: {} = {}।", ty, value)), value, ty);
+    }
+}
+
+#[test]
+fn smaller_integer_literals_work_wherever_a_type_is_expected() {
+    let source = "संरचना वर्णकः\nरक्तः: अपू८।\nइति\n\
+                  विधान वर्णकः\nक्रिया स्थापय(चलऋण स्व, न: अपू८) -> रिक्त\nस्व.रक्तः = न।\nइति\nइति\n\
+                  क्रिया लघु(न: पूर्ण३२) -> पूर्ण३२\nयदि न < १०\nप्रति ०।\nइति\nप्रति न।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\n\
+                  मान विकार्य क: पूर्ण३२ = ५।\nक = -७।\nक = लघु(३)।\nमुद्रय(क == ०, १ <= क)।\n\
+                  मान विकार्य स: सूची[पूर्ण३२] = [१, -२]।\nस[०] = ४।\n\
+                  मान विकार्य व = वर्णकः(रक्तः: २५५)।\nव.रक्तः = १०।\nव.स्थापय(२०)।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+#[test]
+fn a_wider_variable_still_does_not_fit_a_smaller_type() {
+    let result = check_main("मान क = ५।\nमान ख: पूर्ण३२ = क।");
+    assert!(matches!(result, Err(TypeError::Mismatch { .. })), "{:?}", result);
+}

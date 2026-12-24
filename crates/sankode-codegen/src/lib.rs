@@ -386,12 +386,14 @@ impl CodeGenerator {
         };
 
         out.push_str(&format!(r#"
+static void snk_start(void) {{ {} }}
+
 int main(int argc, char** argv) {{
     (void)argc; (void)argv;
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    {}
+    snk_run(snk_start);
     return 0;
 }}
 "#, main_call));
@@ -420,11 +422,11 @@ int main(int argc, char** argv) {{
             }
         }
 
-        let mut s = format!("SnkValue {}({}) {{\n", fn_name, params.join(", "));
+        let mut s = format!("SnkValue {}({}) {{\n    snk_enter();\n", fn_name, params.join(", "));
         for stmt in &func.body {
             s.push_str(&self.gen_stmt(stmt, 1)?);
         }
-        s.push_str("    return snk_val_unit();\n");
+        s.push_str("    return snk_leave(snk_val_unit());\n");
         s.push_str("}\n");
 
         self.scopes = prev_scopes;
@@ -502,9 +504,9 @@ int main(int argc, char** argv) {{
             }
             Statement::Return { value, .. } => {
                 if let Some(e) = value {
-                    format!("{}return {};\n", pad, self.gen_expr(e, &mut pre)?)
+                    format!("{}return snk_leave({});\n", pad, self.gen_expr(e, &mut pre)?)
                 } else {
-                    format!("{}return snk_val_unit();\n", pad)
+                    format!("{}return snk_leave(snk_val_unit());\n", pad)
                 }
             }
             Statement::Expr(expr) => format!("{}{};\n", pad, self.gen_expr(expr, &mut pre)?),
@@ -744,7 +746,7 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 
     for compiler in ["gcc", "clang"] {
         let mut command = Command::new(compiler);
-        command.args(["-O2", "-std=c99"]).arg(source).arg("-lm").arg("-o").arg(output_exe);
+        command.args(["-O2", "-std=c99", "-pthread"]).arg(source).arg("-lm").arg("-o").arg(output_exe);
         match run_compiler(&mut command) {
             Attempt::Built => return Ok(()),
             Attempt::Missing => {}
@@ -787,6 +789,7 @@ pub const C_RUNTIME: &str = r#"
 #include <intrin.h>
 #define SNK_NORETURN __declspec(noreturn)
 #else
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define SNK_NORETURN __attribute__((noreturn))
@@ -856,6 +859,39 @@ static inline SnkValue snk_val_unit() { SnkValue v; v.type = SNK_UNIT; v.type_ta
 static inline SnkValue snk_val_int(int64_t i) { SnkValue v; v.type = SNK_INT; v.type_tag = 0; v.as.i = i; return v; }
 static inline SnkValue snk_val_float(double f) { SnkValue v; v.type = SNK_FLOAT; v.type_tag = 0; v.as.f = f; return v; }
 static inline SnkValue snk_val_bool(bool b) { SnkValue v; v.type = SNK_BOOL; v.type_tag = 0; v.as.i = 0; v.as.b = b; return v; }
+
+/* Calls: the interpreter's depth limit, and a stack large enough to reach it.
+   Only the part of the stack that is used takes up memory. */
+#define SNK_MAX_CALL_DEPTH 10000
+#define SNK_STACK_SIZE ((size_t)256 * 1024 * 1024)
+static int snk_call_depth = 0;
+static inline void snk_enter(void) {
+    if (++snk_call_depth > SNK_MAX_CALL_DEPTH)
+        snk_fail("आह्वान-सीमा अतिक्रान्ता (Call stack depth limit exceeded): %d frames (possible infinite recursion)", SNK_MAX_CALL_DEPTH);
+}
+static inline SnkValue snk_leave(SnkValue result) { snk_call_depth--; return result; }
+
+typedef void (*SnkStart)(void);
+#ifdef _WIN32
+static DWORD WINAPI snk_thread(LPVOID start) { (*(SnkStart*)start)(); return 0; }
+static void snk_run(SnkStart start) {
+    HANDLE thread = CreateThread(NULL, SNK_STACK_SIZE, snk_thread, &start, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!thread) snk_fail("स्मृतिः अपर्याप्ता (Out of memory)");
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+#else
+static void* snk_thread(void* start) { (*(SnkStart*)start)(); return NULL; }
+static void snk_run(SnkStart start) {
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    if (pthread_attr_setstacksize(&attributes, SNK_STACK_SIZE) || pthread_create(&thread, &attributes, snk_thread, &start))
+        snk_fail("स्मृतिः अपर्याप्ता (Out of memory)");
+    pthread_join(thread, NULL);
+}
+#endif
+
 /* Takes ownership of s */
 static inline SnkValue snk_val_own(char* s) { SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = s; return v; }
 static inline SnkValue snk_val_strn(const char* s, size_t len) {

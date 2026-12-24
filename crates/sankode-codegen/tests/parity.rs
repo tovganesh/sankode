@@ -164,7 +164,7 @@ fn numbers_print_alike_at_the_extremes() {
 fn list_literals_hold_exactly_their_elements() {
     assert_prints(
         &main_fn(
-            "मान स = [१, २, ३]।\n\
+            "मान विकार्य स = [१, २, ३]।\n\
              मुद्रय(सूची_दैर्घ्यम्(स), \" \", स[०], \" \", स[२])।\n\
              सूची_संयोजय(स, ४)।\n\
              स[०] = ९।\n\
@@ -371,4 +371,63 @@ fn c_compiler_errors_are_reported() {
         Err(e) => assert!(e.to_string().contains("missing_name"), "{}", e),
         Ok(()) => panic!("invalid C was accepted"),
     }
+}
+
+// --- Mutable references ------------------------------------------------------
+
+#[test]
+fn changes_through_a_mutable_reference_reach_the_caller() {
+    assert_prints(
+        "संरचना गणक\nमानम्: पूर्ण६४।\nइति\n\
+         क्रिया वर्धय(ग: चलऋण गणक) -> रिक्त\nग.मानम् = ग.मानम् + १।\nइति\n\
+         क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nस[०] = ९।\nसूची_संयोजय(स, ३)।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान विकार्य ग = गणक(मानम्: ४)।\nवर्धय(चलऋण ग)।\n\
+         मान विकार्य स = [१, २]।\nपूरय(चलऋण स)।\n\
+         मुद्रय(ग.मानम्, \" \", स)।\nइति\n",
+        &["५ [९, २, ३]"],
+    );
+}
+
+// --- Deep recursion ----------------------------------------------------------
+
+/// `गहन(न)` calls itself until `न` is 0, so with `मुख्य` it is न + 2 calls deep.
+fn recursion(depth: &str) -> String {
+    format!(
+        "क्रिया गहन(न: पूर्ण६४) -> पूर्ण६४\n\
+         यदि न == ०\nप्रति ०।\nअन्यथा\nप्रति १ + गहन(न - १)।\nइति\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमुद्रय(गहन({}))।\nइति\n",
+        depth
+    )
+}
+
+#[test]
+fn recursion_works_up_to_the_limit() {
+    assert_prints(&recursion("९९९८"), &["९९९८"]);
+}
+
+#[test]
+fn recursion_beyond_the_limit_is_an_error() {
+    // -1 never reaches 0.
+    for depth in ["९९९९", "-१"] {
+        if let Some((interpreted, native)) = run_both(&recursion(depth)) {
+            let error = interpreted.error.clone().expect("interpreter should fail");
+            assert!(error.contains("Call stack depth limit exceeded): 10000"), "{}", error);
+            assert_eq!(native, interpreted, "native (left) differs from interpreter (right)");
+        }
+    }
+}
+
+#[test]
+fn returning_from_calls_frees_their_depth() {
+    // 30,000 calls, but never more than three deep.
+    assert_prints(
+        "संरचना पेटी\nमानम्: पूर्ण६४।\nइति\n\
+         विधान पेटी\nक्रिया पश्य(स्व) -> पूर्ण६४\nप्रति स्व.मानम्।\nइति\nइति\n\
+         क्रिया रिक्ता() -> रिक्त\nमान क = १।\nइति\n\
+         क्रिया शीघ्रम्() -> रिक्त\nप्रति।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमान प = पेटी(मानम्: १)।\nमान विकार्य योगः = ०।\n\
+         यावत् योगः < १००००\nरिक्ता()।\nशीघ्रम्()।\nयोगः = योगः + प.पश्य()।\nइति\nमुद्रय(योगः)।\nइति\n",
+        &["१००००"],
+    );
 }

@@ -2,7 +2,7 @@ use crate::types::Type;
 use sankode_core::{
     BinaryOp, Expr, ExprKind, FunctionDecl, Program, Span, Statement, TopLevelItem, UnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq)]
@@ -33,6 +33,10 @@ pub enum TypeError {
     UndefinedMethod { struct_name: String, method: String, span: Span },
     #[error("अनुपस्थितं क्षेत्रम् (Missing field) '{field}' in struct '{struct_name}' at {span}")]
     MissingStructField { struct_name: String, field: String, span: Span },
+    #[error("प्रतिदानाभावः (Missing return): क्रिया '{name}' सर्वेषु मार्गेषु '{expected}' न प्रतिददाति (not every path returns a value) at {span}")]
+    MissingReturn { name: String, expected: String, span: Span },
+    #[error("सीमातिक्रमः (Literal out of range): '{value}' '{ty}' प्रकारे न माति (does not fit) at {span}")]
+    LiteralOutOfRange { value: String, ty: String, span: Span },
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +63,7 @@ pub struct FuncSignature {
 
 pub struct TypeChecker {
     functions: HashMap<String, FuncSignature>,
+    builtins: HashSet<String>,
     structs: HashMap<String, StructInfo>,
     methods: HashMap<(String, String), FuncSignature>,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -72,8 +77,45 @@ fn types_compatible(expected: &Type, actual: &Type) -> bool {
     match (expected, actual) {
         (Type::SoochiAny, Type::Soochi(_)) | (Type::Soochi(_), Type::SoochiAny) => true,
         (Type::Reference(a), b) | (b, Type::Reference(a)) if a.as_ref() == b => true,
+        // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
+        (Type::Reference(a), Type::Reference(b)) | (Type::MutReference(a), Type::MutReference(b)) => {
+            types_compatible(a, b)
+        }
         _ => false,
     }
+}
+
+/// The type a reference points to, or the type itself.
+fn referent(ty: Type) -> Type {
+    match ty {
+        Type::Reference(inner) | Type::MutReference(inner) => *inner,
+        other => other,
+    }
+}
+
+/// The value of an integer literal, with its sign if it has one.
+fn integer_literal(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::DevanagariInteger(value, _) => Some(i128::from(*value)),
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => match &inner.kind {
+            ExprKind::DevanagariInteger(value, _) => Some(-i128::from(*value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether running these statements always ends in a `प्रति`.
+fn always_returns(body: &[Statement]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Statement::Return { .. } => true,
+        Statement::If { then_branch, else_branch: Some(else_branch), .. } => {
+            always_returns(then_branch) && always_returns(else_branch)
+        }
+        // The language has no way to leave this loop except a return.
+        Statement::While { condition, .. } => matches!(condition.kind, ExprKind::BoolLiteral(true)),
+        _ => false,
+    })
 }
 
 impl TypeChecker {
@@ -266,6 +308,7 @@ impl TypeChecker {
         );
 
         Self {
+            builtins: functions.keys().cloned().collect(),
             functions,
             structs: HashMap::new(),
             methods: HashMap::new(),
@@ -400,6 +443,7 @@ impl TypeChecker {
 
         self.current_return_type = prev_ret;
         self.exit_scope();
+        Self::check_returns(method, &sig.return_type)?;
 
         Ok(())
     }
@@ -438,7 +482,8 @@ impl TypeChecker {
 
         for param in &func.params {
             let p_ty = Type::from_annotation(&param.type_ann);
-            self.define_var(param.name.clone(), p_ty, false, param.span);
+            let is_mut = matches!(p_ty, Type::MutReference(_));
+            self.define_var(param.name.clone(), p_ty, is_mut, param.span);
         }
 
         for stmt in &func.body {
@@ -446,7 +491,91 @@ impl TypeChecker {
         }
 
         self.exit_scope();
-        Ok(())
+        Self::check_returns(func, &ret_ty)
+    }
+
+    fn check_returns(func: &FunctionDecl, return_type: &Type) -> Result<(), TypeError> {
+        if *return_type == Type::Rikta || always_returns(&func.body) {
+            return Ok(());
+        }
+        Err(TypeError::MissingReturn {
+            name: func.name.clone(),
+            expected: return_type.to_string(),
+            span: func.span,
+        })
+    }
+
+    /// Checks that the variable or part of a variable named by `place` may be
+    /// changed: its variable is विकार्य, or it is reached through a चलऋण.
+    fn require_mutable(&mut self, place: &Expr) -> Result<(), TypeError> {
+        let immutable = |name: &str| TypeError::CannotMutateImmutable { name: name.to_string(), span: place.span };
+        let mut part = place;
+        let mut shared = false;
+        loop {
+            if let ExprKind::Borrow { is_mut, expr: inner } = &part.kind {
+                shared |= !is_mut;
+                part = inner;
+                continue;
+            }
+            if !shared {
+                match self.check_expr(part)? {
+                    Type::MutReference(_) => return Ok(()),
+                    Type::Reference(_) => shared = true,
+                    _ => {}
+                }
+            }
+            match &part.kind {
+                ExprKind::FieldAccess { target, .. } | ExprKind::Index { target, .. } => part = target,
+                ExprKind::Identifier(name) => {
+                    let is_mut = self.lookup_var(name).is_some_and(|info| info.is_mut);
+                    return if is_mut && !shared { Ok(()) } else { Err(immutable(name)) };
+                }
+                _ if shared => return Err(immutable("ऋण")),
+                // A value just made by a call or literal belongs to nobody else.
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Checks `expr` where a value of type `expected` is needed. An integer
+    /// literal takes the expected integer type if its value fits.
+    fn check_expr_as(&mut self, expr: &Expr, expected: &Type) -> Result<Type, TypeError> {
+        if let (Some(value), Some((low, high))) = (integer_literal(expr), expected.integer_range()) {
+            if value < low || value > high {
+                let digits: String = value
+                    .unsigned_abs()
+                    .to_string()
+                    .bytes()
+                    .map(|b| char::from_u32('०' as u32 + u32::from(b - b'0')).unwrap())
+                    .collect();
+                return Err(TypeError::LiteralOutOfRange {
+                    value: if value < 0 { format!("-{}", digits) } else { digits },
+                    ty: expected.to_string(),
+                    span: expr.span,
+                });
+            }
+            return Ok(expected.clone());
+        }
+        if let (ExprKind::ArrayLiteral(elements), Type::Soochi(element)) = (&expr.kind, expected) {
+            for el in elements {
+                self.expect_type(el, element)?;
+            }
+            return Ok(expected.clone());
+        }
+        self.check_expr(expr)
+    }
+
+    /// Checks `expr` and requires a type compatible with `expected`.
+    fn expect_type(&mut self, expr: &Expr, expected: &Type) -> Result<Type, TypeError> {
+        let found = self.check_expr_as(expr, expected)?;
+        if !types_compatible(expected, &found) {
+            return Err(TypeError::Mismatch {
+                expected: expected.to_string(),
+                found: found.to_string(),
+                span: expr.span,
+            });
+        }
+        Ok(found)
     }
 
     fn check_statement(&mut self, stmt: &Statement) -> Result<(), TypeError> {
@@ -458,19 +587,12 @@ impl TypeChecker {
                 init,
                 span,
             } => {
-                let init_ty = self.check_expr(init)?;
                 let final_ty = if let Some(ann) = type_ann {
                     let expected_ty = Type::from_annotation(ann);
-                    if !types_compatible(&expected_ty, &init_ty) {
-                        return Err(TypeError::Mismatch {
-                            expected: expected_ty.to_string(),
-                            found: init_ty.to_string(),
-                            span: init.span,
-                        });
-                    }
+                    self.expect_type(init, &expected_ty)?;
                     expected_ty
                 } else {
-                    init_ty
+                    self.check_expr(init)?
                 };
 
                 self.define_var(name.clone(), final_ty, *is_mut, *span);
@@ -496,15 +618,7 @@ impl TypeChecker {
                     });
                 }
 
-                let val_ty = self.check_expr(value)?;
-                if !types_compatible(&var_info.ty, &val_ty) {
-                    return Err(TypeError::Mismatch {
-                        expected: var_info.ty.to_string(),
-                        found: val_ty.to_string(),
-                        span: value.span,
-                    });
-                }
-
+                self.expect_type(value, &var_info.ty)?;
                 Ok(())
             }
             Statement::FieldAssignment {
@@ -567,15 +681,7 @@ impl TypeChecker {
                         span: *span,
                     })?;
 
-                let val_ty = self.check_expr(value)?;
-                if !types_compatible(expected_field_ty, &val_ty) {
-                    return Err(TypeError::Mismatch {
-                        expected: expected_field_ty.to_string(),
-                        found: val_ty.to_string(),
-                        span: value.span,
-                    });
-                }
-
+                self.expect_type(value, expected_field_ty)?;
                 Ok(())
             }
             Statement::If {
@@ -631,7 +737,8 @@ impl TypeChecker {
             }
             Statement::Return { value, span } => {
                 let val_ty = if let Some(expr) = value {
-                    self.check_expr(expr)?
+                    let expected = self.current_return_type.clone();
+                    self.check_expr_as(expr, &expected)?
                 } else {
                     Type::Rikta
                 };
@@ -652,7 +759,8 @@ impl TypeChecker {
                 value,
                 span,
             } => {
-                let target_ty = self.check_expr(target)?;
+                let target_ty = referent(self.check_expr(target)?);
+                self.require_mutable(target)?;
                 let idx_ty = self.check_expr(index)?;
                 if idx_ty != Type::Purna64 && idx_ty != Type::Unknown {
                     return Err(TypeError::Mismatch {
@@ -661,19 +769,15 @@ impl TypeChecker {
                         span: index.span,
                     });
                 }
-                let val_ty = self.check_expr(value)?;
                 match target_ty {
-                    Type::Soochi(ref elem_ty) => {
-                        if !types_compatible(elem_ty, &val_ty) {
-                            return Err(TypeError::Mismatch {
-                                expected: elem_ty.to_string(),
-                                found: val_ty.to_string(),
-                                span: value.span,
-                            });
-                        }
+                    Type::Soochi(elem_ty) => {
+                        self.expect_type(value, &elem_ty)?;
                         Ok(())
                     }
-                    Type::SoochiAny | Type::Unknown => Ok(()),
+                    Type::SoochiAny | Type::Unknown => {
+                        self.check_expr(value)?;
+                        Ok(())
+                    }
                     other => Err(TypeError::Mismatch {
                         expected: "सूची (List)".to_string(),
                         found: other.to_string(),
@@ -713,7 +817,7 @@ impl TypeChecker {
                 }
             }
             ExprKind::Index { target, index } => {
-                let target_ty = self.check_expr(target)?;
+                let target_ty = referent(self.check_expr(target)?);
                 let idx_ty = self.check_expr(index)?;
                 if idx_ty != Type::Purna64 && idx_ty != Type::Unknown {
                     return Err(TypeError::Mismatch {
@@ -772,25 +876,25 @@ impl TypeChecker {
             ExprKind::Borrow { is_mut, expr: inner } => {
                 let inner_ty = self.check_expr(inner)?;
                 if *is_mut {
-                    // Check if variable being mutably borrowed is declared as mutable!
-                    if let ExprKind::Identifier(ref name) = inner.kind {
-                        if let Some(info) = self.lookup_var(name) {
-                            if !info.is_mut {
-                                return Err(TypeError::CannotMutateImmutable {
-                                    name: name.clone(),
-                                    span: expr.span,
-                                });
-                            }
-                        }
-                    }
+                    self.require_mutable(inner)?;
                     Ok(Type::MutReference(Box::new(inner_ty)))
                 } else {
                     Ok(Type::Reference(Box::new(inner_ty)))
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let l_ty = self.check_expr(left)?;
-                let r_ty = self.check_expr(right)?;
+                let mut l_ty = self.check_expr(left)?;
+                let mut r_ty = self.check_expr(right)?;
+                let is_comparison = !matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                );
+                // A literal may be compared with a value of any integer type.
+                if is_comparison && integer_literal(right).is_some() {
+                    r_ty = self.check_expr_as(right, &l_ty)?;
+                } else if is_comparison && integer_literal(left).is_some() {
+                    l_ty = self.check_expr_as(left, &r_ty)?;
+                }
 
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
@@ -822,7 +926,7 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                        if (l_ty == r_ty && (l_ty == Type::Purna64 || l_ty == Type::Ansha64))
+                        if (l_ty == r_ty && (l_ty.integer_range().is_some() || l_ty == Type::Ansha64))
                             || l_ty == Type::Unknown
                             || r_ty == Type::Unknown
                         {
@@ -863,8 +967,17 @@ impl TypeChecker {
                     });
                 }
 
+                if callee == "सूची_संयोजय" {
+                    self.require_mutable(&args[0])?;
+                }
+
+                let is_builtin = self.builtins.contains(callee);
                 for (param_ty, arg_expr) in sig.params.iter().zip(args.iter()) {
-                    let arg_ty = self.check_expr(arg_expr)?;
+                    let mut arg_ty = self.check_expr_as(arg_expr, param_ty)?;
+                    if is_builtin {
+                        // Built-ins only look at their arguments, or append to a चलऋण list.
+                        arg_ty = referent(arg_ty);
+                    }
                     if !types_compatible(param_ty, &arg_ty) {
                         return Err(TypeError::Mismatch {
                             expected: param_ty.to_string(),
@@ -966,16 +1079,7 @@ impl TypeChecker {
 
                 let self_param_ty = &sig.params[0];
                 if let Type::MutReference(_) = self_param_ty {
-                    if let ExprKind::Identifier(ref var_name) = target.kind {
-                        if let Some(info) = self.lookup_var(var_name) {
-                            if !info.is_mut {
-                                return Err(TypeError::CannotMutateImmutable {
-                                    name: var_name.clone(),
-                                    span: target.span,
-                                });
-                            }
-                        }
-                    }
+                    self.require_mutable(target)?;
                 }
 
                 // Check remaining args against params[1..]
@@ -989,7 +1093,7 @@ impl TypeChecker {
                 }
 
                 for (param_ty, arg_expr) in sig.params[1..].iter().zip(args.iter()) {
-                    let arg_ty = self.check_expr(arg_expr)?;
+                    let arg_ty = self.check_expr_as(arg_expr, param_ty)?;
                     if param_ty != &arg_ty && arg_ty != Type::Unknown {
                         return Err(TypeError::Mismatch {
                             expected: param_ty.to_string(),
@@ -1013,7 +1117,6 @@ impl TypeChecker {
 
                 let mut provided_fields = HashMap::new();
                 for (f_name, f_expr) in fields {
-                    let f_ty = self.check_expr(f_expr)?;
                     let expected_ty = s_info
                         .fields
                         .get(f_name)
@@ -1023,14 +1126,7 @@ impl TypeChecker {
                             span: f_expr.span,
                         })?;
 
-                    if !types_compatible(expected_ty, &f_ty) {
-                        return Err(TypeError::Mismatch {
-                            expected: expected_ty.to_string(),
-                            found: f_ty.to_string(),
-                            span: f_expr.span,
-                        });
-                    }
-
+                    let f_ty = self.expect_type(f_expr, expected_ty)?;
                     provided_fields.insert(f_name.clone(), f_ty);
                 }
 

@@ -106,10 +106,14 @@ Sankode is strongly and statically typed:
 | प्रकारः (Type) | विवरणम् (Description) | उदाहरणम् (Example) |
 |---|---|---|
 | `पूर्ण६४` | 64-bit signed integer | `४२`, `-१००`, `०` |
+| `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२` | Smaller signed integers (no arithmetic yet) | `मान क: पूर्ण३२ = ४२।` |
+| `अपू८`, `अपू१६`, `अपू३२`, `अपू६४` | Unsigned integers (no arithmetic yet) | `मान र: अपू८ = २५५।` |
 | `अंश६४` | 64-bit IEEE-754 floating point | `३.१४१५९`, `-०.५`, `१०.०` |
 | `सूत्र` | UTF-8 String literal | `"नमस्ते जगत्"`, `"सङ्कोडः"` |
 | `द्वैध` | Boolean (`सत्यम्` or `मिथ्या`) | `सत्यम्` (true), `मिथ्या` (false) |
 | `रिक्त` | Unit type (equivalent to Rust `()`) | Return type of void functions |
+
+An integer literal is `पूर्ण६४` unless another integer type is expected, and it must fit that type: `मान र: अपू८ = २५६।` is an error. `अपू६४` holds values only up to the largest `पूर्ण६४`.
 
 ---
 
@@ -131,11 +135,13 @@ To allow a variable to be modified, declare it with `विकार्य`:
 मुद्रय("गणना = ", गणना)।
 ```
 
+The same holds for the contents of lists and structures: a list bound without `विकार्य` cannot be changed or appended to.
+
 ---
 
 ## ६. क्रियाः (Functions)
 
-Functions are declared with `क्रिया`, take typed parameters, specify return types with `->`, and end with `इति`. Values are returned using `प्रति`.
+Functions are declared with `क्रिया`, take typed parameters, specify return types with `->`, and end with `इति`. Values are returned using `प्रति`. A function that declares a return type must return a value on every path.
 
 ```sankode
 क्रिया योजय(क: पूर्ण६४, ख: पूर्ण६४) -> पूर्ण६४
@@ -289,6 +295,7 @@ cargo run -p sankode-cli -- run --native examples/शाकुन्तल_ऋ�
 
 # Emit the generated C source code:
 cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ् --emit-c
+# To compile that C yourself with GCC or Clang, add: -pthread -lm
 
 # Run via interpreter:
 cargo run -p sankode-cli -- run examples/नमस्ते_जगत्.सङ्
@@ -317,8 +324,8 @@ Inside the REPL:
 A small browser-based editor, served locally:
 ```bash
 cargo run -p sankode-studio
-# Alternatively:
-cargo run -p sankode-cli -- studio
+# Alternatively, from any folder, with the built program:
+sankode studio
 ```
 Features:
 - **Dual Execution**: Run in either `sankode` mode (with type and borrow checking) or `sanskript` mode (without the static checks). Both use the interpreter.
@@ -411,6 +418,21 @@ Sankode provides first-class dynamic lists with Devanagari bracket syntax:
 मुद्रय("प्रथमः मानः = ", सारणी[०])।
 सारणी[०] = ९९।
 मुद्रय("परिवर्तितः मानः = ", सारणी[०])।
+```
+
+To let a function change a list, pass it as `चलऋण`:
+
+```sankode
+क्रिया पूरय(सू: चलऋण सूची) -> रिक्त
+    सू[०] = ९।
+    सूची_संयोजय(सू, ३)।
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान विकार्य सारणी = [१, २]।
+    पूरय(चलऋण सारणी)।
+    मुद्रय(सारणी)।    ॥ [९, २, ३] ॥
+इति
 ```
 
 #### सूची-सम्बद्धाः क्रियाः (List Built-in Procedures)
