@@ -238,7 +238,11 @@ Fields are initialized using named fields (`क्षेत्र: मान`):
 
 Sankode has a simplified ownership check inspired by Rust. It finds common mistakes at compile time, such as using a value after it has been moved.
 
-> **Note:** This check is not a guarantee of memory safety. It accepts some programs that Rust would reject: moving a value inside a loop, moving a value while it is borrowed, and returning a reference to a local variable. None of these leads to a memory error at present, but only because the interpreter uses reference counting and native binaries never free memory.
+> **Note:** This check is not a guarantee of memory safety. Two gaps are known:
+> - A value read from a `सूची` whose element type is not known is not followed. Name the type, as in `सूची[पूर्ण६४]`, to have it checked.
+> - `सूची_सृज(३, [०])` puts the same inner list in all three places, and does not copy it.
+>
+> Neither leads to a memory error at present, because the interpreter uses reference counting and native binaries never free memory.
 
 ### 9.1 Move Semantics (स्वामित्व-हस्तान्तरणम्)
 Assigning a non-copy value or passing it to another function transfers ownership:
@@ -254,6 +258,23 @@ Assigning a non-copy value or passing it to another function transfers ownership
 इति
 ```
 
+The check follows branches and loops. A value moved in one branch cannot be used after the `यदि`, and a value made outside a loop cannot be moved inside it, unless the variable is given a new value (`विकार्य`) before the next pass.
+
+A list or structure has one owner, so it cannot be moved out of another value. Borrow it instead. Numbers and strings are copied:
+```sankode
+संरचना पेटी
+    नाम: सूत्र।
+    सूचिका: सूची[पूर्ण६४]।
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान प = पेटी(नाम: "प्रथमा", सूचिका: [१, २])।
+    मान न = प.नाम।              ॥ प्रतिलिपिः (copied) ॥
+    मान स = ऋण प.सूचिका।        ॥ 'ऋण' विना दोषः (an error without ऋण) ॥
+    मुद्रय(न, स, प)।
+इति
+```
+
 ### 9.2 Borrowing (ऋणग्रहणम्)
 Instead of moving ownership, you can borrow values:
 - `ऋण चर`: Read-only, immutable borrow.
@@ -263,8 +284,10 @@ Instead of moving ownership, you can borrow values:
 1. You may have any number of immutable references (`ऋण`).
 2. OR you may have exactly one mutable reference (`चलऋण`).
 3. You cannot have both at the same time.
+4. A borrowed value cannot be moved, and cannot be changed except through its `चलऋण`. It can still be read.
+5. A reference cannot outlive its value, so a function cannot return a reference to its own variable.
 
-A borrow bound to a variable lasts until the end of the function, and not until its last use as in Rust.
+A borrow bound to a variable lasts until the end of the block of that variable, or until the variable is given another value. It does not end at its last use as in Rust. A `चलऋण` passed to a function is only lent to it, and can be used again after the call.
 
 ```sankode
 क्रिया मुख्य() -> रिक्त

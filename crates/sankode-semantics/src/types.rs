@@ -69,6 +69,22 @@ impl Type {
         }
     }
 
+    /// The type of `ऋण` or `चलऋण` applied to a value of type `inner`. There is no
+    /// reference to a reference: borrowing one gives a reference to its value.
+    pub fn borrowed(inner: Type, is_mut: bool) -> Self {
+        match inner {
+            Type::Reference(value) => Type::Reference(value),
+            Type::MutReference(value) if is_mut => Type::MutReference(value),
+            Type::MutReference(value) => Type::Reference(value),
+            value if is_mut => Type::MutReference(Box::new(value)),
+            value => Type::Reference(Box::new(value)),
+        }
+    }
+
+    pub fn is_reference(&self) -> bool {
+        matches!(self, Type::Reference(_) | Type::MutReference(_))
+    }
+
     pub fn from_annotation(ann: &TypeAnnotation) -> Self {
         match ann {
             TypeAnnotation::Simple(name) => match name.as_str() {
@@ -93,10 +109,10 @@ impl Type {
                 Type::Soochi(Box::new(Self::from_annotation(inner)))
             }
             TypeAnnotation::Reference(inner) => {
-                Type::Reference(Box::new(Self::from_annotation(inner)))
+                Type::borrowed(Self::from_annotation(inner), false)
             }
             TypeAnnotation::MutReference(inner) => {
-                Type::MutReference(Box::new(Self::from_annotation(inner)))
+                Type::borrowed(Self::from_annotation(inner), true)
             }
         }
     }

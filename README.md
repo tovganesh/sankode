@@ -136,7 +136,7 @@ Measured at tag `arxiv-v1` on an Intel Core i9-13900H running Windows 11, with M
 
 ## 🚧 Limitations
 
-- **The ownership checker is not sound.** It accepts some programs that Rust would reject, such as moving a value inside a loop, moving a value while it is borrowed, returning a reference to a local variable, or changing an immutable list through a borrow that was given a plain list type. It also rejects some valid programs.
+- **The ownership checker has gaps.** Values read from a `सूची` whose element type is not known are not followed, so a list inside such a list can have two owners. `सूची_सृज` with a list or structure as the initial value repeats the same one, and does not copy it. The checker also rejects some valid programs, because a borrow lasts until the end of the block of its variable, and borrowing one field borrows the whole structure.
 - **Native binaries do not free memory.** There are no garbage-collection pauses, but long-running programs are not practical yet.
 - **The language is incomplete.** There are no logical operators (and, or, not) or modules, and `स्थिर`, `विकल्प`, `गुण`, `प्रत्येक`, `भङ्ग`, and `अनुवृत्त` are reserved but not implemented.
 - **Calls can nest at most 10,000 deep.** Going deeper stops the program with an error, in the interpreter and in native code.

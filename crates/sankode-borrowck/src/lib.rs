@@ -1,6 +1,18 @@
-use sankode_core::{Expr, ExprKind, FunctionDecl, Program, Span, Statement, TopLevelItem};
-use sankode_semantics::Type;
-use std::collections::HashMap;
+//! The ownership checker. It follows a program that passed the type checker
+//! statement by statement, joining what it knows after branches and repeating
+//! loops until nothing new is learned.
+//!
+//! - A list, structure or string variable is used up when it is moved.
+//! - A borrow lasts as long as a variable that may hold the reference: until the
+//!   end of that variable's block, or until it gets another value.
+//! - A list or structure has one owner, so none can be moved out of another
+//!   value or from behind a reference. Strings never change and are copied.
+//! - A value read from a सूची of unnamed element type has no known type. Such
+//!   values are not followed.
+
+use sankode_core::{Expr, ExprKind, FunctionDecl, Span, Statement, TopLevelItem};
+use sankode_semantics::{FuncSignature, Type, TypedProgram};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq)]
@@ -11,6 +23,12 @@ pub enum BorrowError {
         span: Span,
         moved_at: Span,
     },
+    #[error("स्वामित्व-दोषः: आवर्तने चरस्य '{name}' पुनः सङ्क्रमणम् अमान्यम् (Moved again on the next pass of the loop) at {span}")]
+    MoveInLoop { name: String, span: Span },
+    #[error("स्वामित्व-दोषः: '{name}' इत्यस्मात् सङ्क्रमणम् अमान्यम्, ऋणं प्रयुज्यताम् (Cannot move out of '{name}', borrow instead) at {span}")]
+    MoveOutOfPart { name: String, span: Span },
+    #[error("ऋण-दोषः: ऋणग्रस्तचरस्य सङ्क्रमणम् अमान्यम् (Cannot move '{name}' while borrowed) at {span}")]
+    MoveWhileBorrowed { name: String, span: Span },
     #[error("ऋण-दोषः: चरः '{name}' पूर्वमेव चलऋणेन बद्धः अस्ति (Already mutably borrowed) at {span}")]
     AlreadyMutablyBorrowed { name: String, span: Span },
     #[error("ऋण-दोषः: ऋणग्रस्तचरस्य विकारः अमान्यः (Cannot mutate '{name}' while borrowed) at {span}")]
@@ -21,443 +39,830 @@ pub enum BorrowError {
     BorrowWhileMutablyBorrowed { name: String, span: Span },
     #[error("ऋण-दोषः: सङ्क्रान्तचरस्य ऋणग्रहणं न शक्यते (Cannot borrow moved variable '{name}') at {span}")]
     BorrowMoved { name: String, span: Span },
+    #[error("ऋण-दोषः: स्थानीयस्य '{name}' इत्यस्य ऋणं प्रतिदातुं न शक्यते (Cannot return a reference to local '{name}') at {span}")]
+    ReturnsLocalReference { name: String, span: Span },
+    #[error("ऋण-दोषः: '{name}' स्वऋणात् पूर्वं नश्यति (Borrowed '{name}' does not live long enough) at {span}")]
+    DoesNotLiveLongEnough { name: String, span: Span },
 }
 
-#[derive(Debug, Clone)]
-pub struct BindingState {
-    pub ty: Type,
-    pub is_mut: bool,
-    pub moved_at: Option<Span>,
-    pub shared_borrows: usize,
-    pub is_mutably_borrowed: bool,
+type Check<T = ()> = Result<T, BorrowError>;
+type VarId = usize;
+
+struct Variable {
+    name: String,
+    ty: Type,
+    /// False for स्व, which the caller owns, and for top-level variables inside
+    /// functions, which may run more than once.
+    owned: bool,
 }
 
-pub struct BorrowChecker {
-    scopes: Vec<HashMap<String, BindingState>>,
-    temporary_borrows: Vec<(String, bool)>,
+/// A reference to `var` or to a part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Loan {
+    var: VarId,
+    is_mut: bool,
+    /// Whether the value lent is itself behind a reference, and so outlives `var`.
+    outlives_var: bool,
 }
 
-impl BorrowChecker {
-    pub fn new() -> Self {
-        Self {
-            scopes: vec![HashMap::new()],
-            temporary_borrows: Vec::new(),
+type Loans = BTreeSet<Loan>;
+
+/// What may be true at one point of the program.
+#[derive(Clone, Default, PartialEq)]
+struct State {
+    /// After a return. Nothing here can run.
+    unreachable: bool,
+    /// Variables that may have been moved, and where.
+    moved: BTreeMap<VarId, Span>,
+    /// The references each variable may hold.
+    held: BTreeMap<VarId, Loans>,
+}
+
+impl State {
+    /// The state where two paths meet.
+    fn join(self, other: State) -> State {
+        if self.unreachable {
+            return other;
+        }
+        if other.unreachable {
+            return self;
+        }
+        let mut joined = self;
+        for (var, span) in other.moved {
+            joined.moved.entry(var).or_insert(span);
+        }
+        for (var, loans) in other.held {
+            joined.held.entry(var).or_default().extend(loans);
+        }
+        joined
+    }
+}
+
+/// A function, or a method with the name of its structure.
+type Callable = (Option<String>, String);
+
+/// What a function does with top-level variables, itself or through its calls.
+#[derive(Clone, Default, PartialEq)]
+struct Effects {
+    used: BTreeSet<String>,
+    changed: BTreeSet<String>,
+    /// Borrowed variables, and whether as चलऋण.
+    borrowed: BTreeMap<String, bool>,
+    calls: BTreeSet<Callable>,
+}
+
+/// A variable or a part of one, or a value that no variable owns.
+struct Place {
+    var: Option<VarId>,
+    /// Whether it is reached through a reference.
+    behind_reference: bool,
+    /// The references in the value, when no variable owns it.
+    loans: Loans,
+}
+
+const TEMPORARY: &str = "अस्थायि-मानम्";
+
+struct Checker<'a> {
+    program: &'a TypedProgram<'a>,
+    /// Every variable met so far. A `VarId` is an index into this.
+    variables: Vec<Variable>,
+    /// The top-level variables, then, in a function, its parameters, then one
+    /// scope for each open block.
+    scopes: Vec<Vec<VarId>>,
+    state: State,
+    /// References in values that the current statement has made but not yet stored.
+    temporaries: Vec<Loan>,
+    /// Where each variable was last borrowed, for messages.
+    borrowed_at: HashMap<VarId, Span>,
+    in_function: bool,
+    return_type: Type,
+    /// What the function being checked does itself.
+    effects: Effects,
+    /// What every function does, once known.
+    all_effects: HashMap<Callable, Effects>,
+}
+
+/// Checks moves and borrows in the whole program.
+pub fn check_ownership(program: &TypedProgram) -> Check {
+    let mut checker = Checker {
+        program,
+        variables: Vec::new(),
+        scopes: vec![Vec::new()],
+        state: State::default(),
+        temporaries: Vec::new(),
+        borrowed_at: HashMap::new(),
+        in_function: false,
+        return_type: Type::Rikta,
+        effects: Effects::default(),
+        all_effects: HashMap::new(),
+    };
+    // The first round finds what each function does with top-level variables,
+    // which the second round needs to check calls.
+    let direct = checker.check_functions()?;
+    checker.all_effects = include_callees(direct);
+    checker.check_functions()?;
+    checker.check_top_level()
+}
+
+fn include_callees(mut effects: HashMap<Callable, Effects>) -> HashMap<Callable, Effects> {
+    loop {
+        let before = effects.clone();
+        for own in effects.values_mut() {
+            for callee in own.calls.clone() {
+                if let Some(theirs) = before.get(&callee) {
+                    own.used.extend(theirs.used.iter().cloned());
+                    own.changed.extend(theirs.changed.iter().cloned());
+                    for (name, is_mut) in &theirs.borrowed {
+                        *own.borrowed.entry(name.clone()).or_default() |= is_mut;
+                    }
+                }
+            }
+        }
+        if effects == before {
+            return effects;
         }
     }
+}
 
-    pub fn check_program(&mut self, program: &Program) -> Result<(), BorrowError> {
-        for item in &program.items {
+/// Lists and structures are followed from owner to owner. Numbers, shared
+/// references and values of unknown type are simply copied.
+fn is_copied(ty: &Type) -> bool {
+    ty.is_copy() || *ty == Type::Unknown
+}
+
+fn without_borrow(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Borrow { expr: inner, .. } => without_borrow(inner),
+        _ => expr,
+    }
+}
+
+fn without_reference(ty: &Type) -> &Type {
+    match ty {
+        Type::Reference(inner) | Type::MutReference(inner) => inner,
+        other => other,
+    }
+}
+
+impl<'a> Checker<'a> {
+    // --- Program and functions -----------------------------------------------
+
+    fn check_functions(&mut self) -> Check<HashMap<Callable, Effects>> {
+        let program = self.program;
+        self.in_function = true;
+        self.variables.clear();
+        self.scopes = vec![Vec::new()];
+        for item in &program.program.items {
+            if let TopLevelItem::Statement(Statement::VarDecl { name, type_ann, init, .. }) = item {
+                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), Type::from_annotation);
+                self.define(name, ty, false);
+            }
+        }
+
+        let mut all = HashMap::new();
+        for item in &program.program.items {
             match item {
-                TopLevelItem::Function(func) => self.check_function(func)?,
-                TopLevelItem::Impl(imp) => {
-                    for method in &imp.methods {
-                        self.check_function(method)?;
+                TopLevelItem::Function(func) => {
+                    let effects = self.check_function(func, program.function(&func.name))?;
+                    all.insert((None, func.name.clone()), effects);
+                }
+                TopLevelItem::Impl(block) => {
+                    for method in &block.methods {
+                        let effects = self.check_function(method, program.method(&block.target, &method.name))?;
+                        all.insert((Some(block.target.clone()), method.name.clone()), effects);
                     }
                 }
-                TopLevelItem::Struct(_) => {}
-                TopLevelItem::Statement(stmt) => self.check_statement(stmt)?,
-                TopLevelItem::Comment(_) => {}
+                _ => {}
             }
         }
-        Ok(())
+        Ok(all)
     }
 
-    fn enter_scope(&mut self) {
-        self.scopes.push(HashMap::new());
-    }
-
-    fn exit_scope(&mut self) {
-        self.scopes.pop();
-    }
-
-    fn define_var(&mut self, name: String, ty: Type, is_mut: bool) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(
-                name,
-                BindingState {
-                    ty,
-                    is_mut,
-                    moved_at: None,
-                    shared_borrows: 0,
-                    is_mutably_borrowed: false,
-                },
-            );
+    fn check_function(&mut self, func: &FunctionDecl, signature: Option<&FuncSignature>) -> Check<Effects> {
+        self.state = State::default();
+        self.effects = Effects::default();
+        self.scopes.truncate(1);
+        self.scopes.push(Vec::new());
+        self.return_type = signature.map_or(Type::Unknown, |s| s.return_type.clone());
+        for (i, param) in func.params.iter().enumerate() {
+            let ty = signature
+                .and_then(|s| s.params.get(i).cloned())
+                .unwrap_or_else(|| Type::from_annotation(&param.type_ann));
+            self.define(&param.name, ty, param.name != "स्व");
         }
+        self.scopes.push(Vec::new());
+        self.check_statements(&func.body)?;
+        if !self.state.unreachable {
+            self.check_nothing_local_escapes()?;
+        }
+        Ok(std::mem::take(&mut self.effects))
     }
 
-    fn lookup_var_mut(&mut self, name: &str) -> Option<&mut BindingState> {
-        for scope in self.scopes.iter_mut().rev() {
-            if scope.contains_key(name) {
-                return scope.get_mut(name);
-            }
-        }
-        None
-    }
-
-    fn check_function(&mut self, func: &FunctionDecl) -> Result<(), BorrowError> {
-        self.enter_scope();
-
-        for param in &func.params {
-            let ty = Type::from_annotation(&param.type_ann);
-            self.define_var(param.name.clone(), ty, false);
-        }
-
-        for stmt in &func.body {
-            self.check_statement(stmt)?;
-        }
-
-        self.exit_scope();
-        Ok(())
-    }
-
-    fn check_statement(&mut self, stmt: &Statement) -> Result<(), BorrowError> {
-        let res = self.check_statement_internal(stmt);
-        let is_persisted_borrow = match stmt {
-            Statement::VarDecl { init, type_ann, .. } => {
-                let init_ty = if let Some(ann) = type_ann {
-                    Type::from_annotation(ann)
-                } else {
-                    self.infer_type(init)
-                };
-                matches!(init_ty, Type::Reference(_) | Type::MutReference(_))
-            }
-            _ => false,
-        };
-
-        if !is_persisted_borrow {
-            let to_release = std::mem::take(&mut self.temporary_borrows);
-            for (var_name, is_mut) in to_release {
-                if let Some(state) = self.lookup_var_mut(&var_name) {
-                    if is_mut {
-                        state.is_mutably_borrowed = false;
-                    } else if state.shared_borrows > 0 {
-                        state.shared_borrows -= 1;
-                    }
-                }
-            }
-        } else {
-            self.temporary_borrows.clear();
-        }
-
-        res
-    }
-
-    fn check_statement_internal(&mut self, stmt: &Statement) -> Result<(), BorrowError> {
-        match stmt {
-            Statement::VarDecl {
-                name,
-                is_mut,
-                type_ann,
-                init,
-                ..
-            } => {
-                let init_ty = if let Some(ann) = type_ann {
-                    Type::from_annotation(ann)
-                } else {
-                    self.infer_type(init)
-                };
-
-                // Check init expression for reads and moves
-                self.check_expr_read_or_move(init)?;
-
-                self.define_var(name.clone(), init_ty, *is_mut);
-                Ok(())
-            }
-            Statement::Assignment {
-                target,
-                value,
-                span,
-            } => {
-                // Must be valid to mutate target
-                if let Some(state) = self.lookup_var_mut(target) {
-                    if let Some(moved_at) = state.moved_at {
-                        return Err(BorrowError::UseAfterMove {
-                            name: target.clone(),
-                            span: *span,
-                            moved_at,
-                        });
-                    }
-                    if state.shared_borrows > 0 || state.is_mutably_borrowed {
-                        return Err(BorrowError::MutateWhileBorrowed {
-                            name: target.clone(),
-                            span: *span,
-                        });
-                    }
-                }
-
-                // Check value expression
-                self.check_expr_read_or_move(value)?;
-                Ok(())
-            }
-            Statement::FieldAssignment {
-                target,
-                field: _,
-                value,
-                span,
-            } => {
-                // Must be valid to mutate target
-                if let Some(state) = self.lookup_var_mut(target) {
-                    if let Some(moved_at) = state.moved_at {
-                        return Err(BorrowError::UseAfterMove {
-                            name: target.clone(),
-                            span: *span,
-                            moved_at,
-                        });
-                    }
-                    if state.shared_borrows > 0 || state.is_mutably_borrowed {
-                        return Err(BorrowError::MutateWhileBorrowed {
-                            name: target.clone(),
-                            span: *span,
-                        });
-                    }
-                }
-
-                // Check value expression
-                self.check_expr_read_or_move(value)?;
-                Ok(())
-            }
-            Statement::If {
-                condition,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.check_expr_read(condition)?;
-
-                self.enter_scope();
-                for s in then_branch {
-                    self.check_statement(s)?;
-                }
-                self.exit_scope();
-
-                if let Some(else_stmts) = else_branch {
-                    self.enter_scope();
-                    for s in else_stmts {
-                        self.check_statement(s)?;
-                    }
-                    self.exit_scope();
-                }
-
-                Ok(())
-            }
-            Statement::While {
-                condition, body, ..
-            } => {
-                self.check_expr_read(condition)?;
-
-                self.enter_scope();
-                for s in body {
-                    self.check_statement(s)?;
-                }
-                self.exit_scope();
-
-                Ok(())
-            }
-            Statement::Return { value, .. } => {
-                if let Some(expr) = value {
-                    self.check_expr_read_or_move(expr)?;
-                }
-                Ok(())
-            }
-            Statement::IndexAssignment {
-                target,
-                index,
-                value,
-                ..
-            } => {
-                self.check_expr_read(target)?;
-                self.check_expr_read(index)?;
-                self.check_expr_read_or_move(value)?;
-                Ok(())
-            }
-            Statement::Expr(expr) => {
-                self.check_expr_read(expr)?;
-                Ok(())
+    fn check_top_level(&mut self) -> Check {
+        let program = self.program;
+        self.in_function = false;
+        self.variables.clear();
+        self.scopes = vec![Vec::new()];
+        self.state = State::default();
+        for item in &program.program.items {
+            if let TopLevelItem::Statement(stmt) = item {
+                self.check_statement(stmt)?;
             }
         }
-    }
-
-    fn check_expr_read(&mut self, expr: &Expr) -> Result<(), BorrowError> {
-        match &expr.kind {
-            ExprKind::Identifier(name) => {
-                if let Some(state) = self.lookup_var_mut(name) {
-                    if let Some(moved_at) = state.moved_at {
-                        return Err(BorrowError::UseAfterMove {
-                            name: name.clone(),
-                            span: expr.span,
-                            moved_at,
-                        });
-                    }
-                }
-                Ok(())
-            }
-            ExprKind::Borrow { is_mut, expr: inner } => {
-                if let ExprKind::Identifier(ref name) = inner.kind {
-                    if let Some(state) = self.lookup_var_mut(name) {
-                        if let Some(_moved_at) = state.moved_at {
-                            return Err(BorrowError::BorrowMoved {
-                                name: name.clone(),
-                                span: expr.span,
-                            });
-                        }
-                        if *is_mut {
-                            if state.shared_borrows > 0 {
-                                return Err(BorrowError::MutBorrowWhileImmutablyBorrowed {
-                                    name: name.clone(),
-                                    span: expr.span,
-                                });
-                            }
-                            if state.is_mutably_borrowed {
-                                return Err(BorrowError::AlreadyMutablyBorrowed {
-                                    name: name.clone(),
-                                    span: expr.span,
-                                });
-                            }
-                            state.is_mutably_borrowed = true;
-                        } else {
-                            if state.is_mutably_borrowed {
-                                return Err(BorrowError::BorrowWhileMutablyBorrowed {
-                                    name: name.clone(),
-                                    span: expr.span,
-                                });
-                            }
-                            state.shared_borrows += 1;
-                        }
-                        self.temporary_borrows.push((name.clone(), *is_mut));
-                    }
-                } else {
-                    self.check_expr_read(inner)?;
-                }
-                Ok(())
-            }
-            ExprKind::Binary { left, right, .. } => {
-                self.check_expr_read(left)?;
-                self.check_expr_read(right)?;
-                Ok(())
-            }
-            ExprKind::Unary { expr: inner, .. } => self.check_expr_read(inner),
-            ExprKind::Call { callee, args } => {
-                match callee.as_str() {
-                    "मुद्रय" | "सूची_सृज" | "सूत्र_दैर्घ्यम्" | "सूत्र_वर्ण" | "सूत्र_अंश" | "सूची_दैर्घ्यम्"
-                    | "लॉग" | "घाताङ्क" | "वर्गमूल" | "पूर्णाङ्क" | "अंशाङ्क" | "रेलू" | "महत्तम" | "न्यूनतम"
-                    | "संचिका_पठ" | "संचिका_लेख" | "संचिका_लिख" | "संचिका_विद्यते"
-                    | "सूत्र_विभाजय" | "सूची_संयोग" | "संख्या_पाठ" | "सूत्र_रूप" => {
-                        for arg in args {
-                            self.check_expr_read(arg)?;
-                        }
-                        Ok(())
-                    }
-                    "सूची_संयोजय" => {
-                        if !args.is_empty() {
-                            self.check_expr_read(&args[0])?;
-                        }
-                        for arg in args.iter().skip(1) {
-                            self.check_expr_read_or_move(arg)?;
-                        }
-                        Ok(())
-                    }
-                    _ => {
-                        for arg in args {
-                            self.check_expr_read_or_move(arg)?;
-                        }
-                        Ok(())
-                    }
-                }
-            }
-            ExprKind::FieldAccess { target, .. } => {
-                self.check_expr_read(target)?;
-                Ok(())
-            }
-            ExprKind::MethodCall { target, args, .. } => {
-                self.check_expr_read(target)?;
-                for arg in args {
-                    self.check_expr_read_or_move(arg)?;
-                }
-                Ok(())
-            }
-            ExprKind::StructInit { fields, .. } => {
-                for (_, f_expr) in fields {
-                    self.check_expr_read_or_move(f_expr)?;
-                }
-                Ok(())
-            }
-            ExprKind::ArrayLiteral(elements) => {
-                for elem in elements {
-                    self.check_expr_read_or_move(elem)?;
-                }
-                Ok(())
-            }
-            ExprKind::Index { target, index } => {
-                self.check_expr_read(target)?;
-                self.check_expr_read(index)?;
-                Ok(())
-            }
+        // The program then runs मुख्य.
+        let main = program.program.items.iter().find_map(|item| match item {
+            TopLevelItem::Function(func) if func.name == "मुख्य" => Some(func.span),
+            _ => None,
+        });
+        match main {
+            Some(span) if !self.state.unreachable => self.apply_effects(&(None, "मुख्य".to_string()), span).map(|_| ()),
             _ => Ok(()),
         }
     }
 
-    fn check_expr_read_or_move(&mut self, expr: &Expr) -> Result<(), BorrowError> {
-        match &expr.kind {
-            ExprKind::Identifier(name) => {
-                let is_copy = if let Some(state) = self.lookup_var_mut(name) {
-                    if let Some(moved_at) = state.moved_at {
-                        return Err(BorrowError::UseAfterMove {
-                            name: name.clone(),
-                            span: expr.span,
-                            moved_at,
-                        });
-                    }
-                    state.ty.is_copy()
-                } else {
-                    true
-                };
-
-                // If non-copy type, reading in assignment/argument moves ownership!
-                if !is_copy {
-                    if let Some(state) = self.lookup_var_mut(name) {
-                        state.moved_at = Some(expr.span);
-                    }
+    /// At the end of a function: what its चलऋण parameters lead to lives on, so
+    /// no reference to a local may have been stored there.
+    fn check_nothing_local_escapes(&self) -> Check {
+        for &param in &self.scopes[1] {
+            if matches!(self.variables[param].ty, Type::MutReference(_)) {
+                if let Some(loan) = self.held_by(param).iter().find(|loan| self.is_local(loan)) {
+                    return Err(self.does_not_live_long_enough(loan.var));
                 }
-                Ok(())
             }
-            _ => self.check_expr_read(expr),
+        }
+        Ok(())
+    }
+
+    // --- Variables -----------------------------------------------------------
+
+    fn define(&mut self, name: &str, ty: Type, owned: bool) -> VarId {
+        self.variables.push(Variable { name: name.to_string(), ty, owned });
+        let var = self.variables.len() - 1;
+        self.scopes.last_mut().expect("an open scope").push(var);
+        var
+    }
+
+    fn find(&self, name: &str) -> Option<VarId> {
+        self.scopes.iter().rev().flat_map(|scope| scope.iter().rev()).copied().find(|&var| self.variables[var].name == name)
+    }
+
+    fn find_top_level(&self, name: &str) -> Option<VarId> {
+        self.scopes[0].iter().rev().copied().find(|&var| self.variables[var].name == name)
+    }
+
+    fn name(&self, var: VarId) -> String {
+        self.variables[var].name.clone()
+    }
+
+    /// Whether `var` is a top-level variable seen from inside a function.
+    fn is_outside_function(&self, var: VarId) -> bool {
+        self.in_function && self.scopes[0].contains(&var)
+    }
+
+    /// Whether the loan is of a value that ends with the function.
+    fn is_local(&self, loan: &Loan) -> bool {
+        !loan.outlives_var && !self.is_outside_function(loan.var)
+    }
+
+    fn held_by(&self, var: VarId) -> Loans {
+        self.state.held.get(&var).cloned().unwrap_or_default()
+    }
+
+    fn does_not_live_long_enough(&self, var: VarId) -> BorrowError {
+        let span = self.borrowed_at.get(&var).copied().unwrap_or_default();
+        BorrowError::DoesNotLiveLongEnough { name: self.name(var), span }
+    }
+
+    // --- Statements ----------------------------------------------------------
+
+    fn check_block(&mut self, body: &[Statement]) -> Check {
+        self.in_scope(|checker| checker.check_statements(body))
+    }
+
+    /// A condition is a scope of its own, for the temporary values it borrows.
+    fn check_condition(&mut self, condition: &Expr) -> Check {
+        self.in_scope(|checker| checker.look_at(condition))?;
+        self.temporaries.clear();
+        Ok(())
+    }
+
+    /// Runs `check` in a new scope, then forgets the variables defined there.
+    fn in_scope(&mut self, check: impl FnOnce(&mut Self) -> Check) -> Check {
+        self.scopes.push(Vec::new());
+        check(self)?;
+        let ended = self.scopes.pop().expect("an open scope");
+        if self.state.unreachable || ended.is_empty() {
+            return Ok(());
+        }
+        self.state.moved.retain(|var, _| !ended.contains(var));
+        self.state.held.retain(|var, _| !ended.contains(var));
+        for loan in self.state.held.values().flatten() {
+            if ended.contains(&loan.var) && !loan.outlives_var {
+                return Err(self.does_not_live_long_enough(loan.var));
+            }
+        }
+        for loans in self.state.held.values_mut() {
+            loans.retain(|loan| !ended.contains(&loan.var));
+        }
+        Ok(())
+    }
+
+    fn check_statements(&mut self, body: &[Statement]) -> Check {
+        for stmt in body {
+            if self.state.unreachable {
+                break;
+            }
+            self.check_statement(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn check_statement(&mut self, stmt: &Statement) -> Check {
+        let program = self.program;
+        match stmt {
+            Statement::VarDecl { name, type_ann, init, .. } => {
+                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), Type::from_annotation);
+                let loans = self.take_as(init, &ty, false)?;
+                let var = self.define(name, ty, true);
+                self.state.held.insert(var, loans);
+            }
+            Statement::Assignment { target, value, span } => {
+                let Some(var) = self.find(target) else { return Ok(()) };
+                let ty = self.variables[var].ty.clone();
+                let loans = self.take_as(value, &ty, false)?;
+                self.temporaries.extend(&loans);
+                self.require_not_borrowed(var, *span)?;
+                self.record_change(var);
+                self.require_storable(var, &loans)?;
+                self.state.moved.remove(&var);
+                self.state.held.insert(var, loans);
+            }
+            Statement::FieldAssignment { target, field, value, span } => {
+                let Some(var) = self.find(target) else { return Ok(()) };
+                let ty = match without_reference(&self.variables[var].ty) {
+                    Type::Struct(structure) => program.field(structure, field).cloned().unwrap_or(Type::Unknown),
+                    _ => Type::Unknown,
+                };
+                let loans = self.take_as(value, &ty, false)?;
+                self.change_part(var, loans, *span)?;
+            }
+            Statement::IndexAssignment { target, index, value, span } => {
+                self.look_at(index)?;
+                let loans = self.take_as(value, &self.element_type(target), false)?;
+                self.temporaries.extend(&loans);
+                if let Some(var) = self.place(target)?.var {
+                    self.change_part(var, loans, *span)?;
+                }
+            }
+            Statement::If { condition, then_branch, else_branch, .. } => {
+                self.check_condition(condition)?;
+                let before = self.state.clone();
+                self.check_block(then_branch)?;
+                let after_then = std::mem::replace(&mut self.state, before);
+                if let Some(else_branch) = else_branch {
+                    self.check_block(else_branch)?;
+                }
+                self.state = after_then.join(std::mem::take(&mut self.state));
+            }
+            Statement::While { condition, body, .. } => loop {
+                let before = self.state.clone();
+                self.check_condition(condition)?;
+                let mut after = self.state.clone();
+                // Only a return leaves यावत् सत्यम्.
+                after.unreachable = matches!(condition.kind, ExprKind::BoolLiteral(true));
+                self.check_block(body)?;
+                let next = before.clone().join(std::mem::take(&mut self.state));
+                let settled = next == before;
+                self.state = if settled { after } else { next };
+                if settled {
+                    break;
+                }
+            },
+            Statement::Return { value, span } => {
+                self.check_return(value.as_ref(), *span)?;
+                self.state.unreachable = true;
+            }
+            Statement::Expr(expr) => self.look_at(expr)?,
+        }
+        self.temporaries.clear();
+        Ok(())
+    }
+
+    fn check_return(&mut self, value: Option<&Expr>, span: Span) -> Check {
+        if self.in_function {
+            self.check_nothing_local_escapes()?;
+        }
+        let Some(value) = value else { return Ok(()) };
+        if let ExprKind::Identifier(name) = &value.kind {
+            // Every other variable ends here, and its borrows with it.
+            let returned = self.find(name);
+            self.state.held.retain(|&var, _| Some(var) == returned);
+        }
+        let return_type = self.return_type.clone();
+        let loans = self.take_as(value, &return_type, false)?;
+        if self.in_function {
+            if let Some(loan) = loans.iter().find(|loan| self.is_local(loan)) {
+                return Err(BorrowError::ReturnsLocalReference { name: self.name(loan.var), span });
+            }
+            // The value may have been stored somewhere by the calls in it.
+            self.check_nothing_local_escapes()?;
+        }
+        Ok(())
+    }
+
+    // --- Changing variables --------------------------------------------------
+
+    fn loans_of(&self, var: VarId) -> impl Iterator<Item = &Loan> {
+        self.state.held.values().flatten().chain(&self.temporaries).filter(move |loan| loan.var == var)
+    }
+
+    fn require_not_borrowed(&self, var: VarId, span: Span) -> Check {
+        if self.loans_of(var).next().is_some() {
+            return Err(BorrowError::MutateWhileBorrowed { name: self.name(var), span });
+        }
+        Ok(())
+    }
+
+    /// A function's caller cannot see a reference left in a top-level variable.
+    fn require_storable(&self, var: VarId, loans: &Loans) -> Check {
+        match loans.first() {
+            Some(loan) if self.is_outside_function(var) => Err(self.does_not_live_long_enough(loan.var)),
+            _ => Ok(()),
         }
     }
 
-    fn infer_type(&self, expr: &Expr) -> Type {
-        match &expr.kind {
-            ExprKind::DevanagariInteger(_, _) => Type::Purna64,
-            ExprKind::DevanagariFloat(_, _) => Type::Ansha64,
-            ExprKind::StringLiteral(_) => Type::Sutra,
-            ExprKind::BoolLiteral(_) => Type::Dvaidha,
-            ExprKind::StructInit { name, .. } => Type::Struct(name.clone()),
-            ExprKind::Call { callee, .. } => match callee.as_str() {
-                "सूची_दैर्घ्यम्" | "सूत्र_दैर्घ्यम्" | "पूर्णाङ्क" => Type::Purna64,
-                "लॉग" | "घाताङ्क" | "वर्गमूल" | "अंशाङ्क" | "संख्या_पाठ" | "रेलू" | "महत्तम" | "न्यूनतम" => Type::Ansha64,
-                "संचिका_विद्यते" => Type::Dvaidha,
-                "सूत्र_वर्ण" | "सूत्र_अंश" | "संचिका_पठ" | "सूत्र_रूप" | "सूची_संयोग" => Type::Sutra,
-                "सूची_सृज" | "सूत्र_विभाजय" => Type::SoochiAny,
-                _ => Type::Unknown,
-            },
-            ExprKind::Binary { op, .. } => match op {
-                sankode_core::BinaryOp::Equal
-                | sankode_core::BinaryOp::NotEqual
-                | sankode_core::BinaryOp::Less
-                | sankode_core::BinaryOp::LessEq
-                | sankode_core::BinaryOp::Greater
-                | sankode_core::BinaryOp::GreaterEq => Type::Dvaidha,
-                _ => Type::Unknown,
-            },
-            ExprKind::Borrow { is_mut, expr: inner } => {
-                let inner_ty = self.infer_type(inner);
-                if *is_mut {
-                    Type::MutReference(Box::new(inner_ty))
-                } else {
-                    Type::Reference(Box::new(inner_ty))
+    /// Changes a part of `var`, which then holds `loans` too.
+    fn change_part(&mut self, var: VarId, loans: Loans, span: Span) -> Check {
+        self.temporaries.extend(&loans);
+        self.require_not_moved(var, span)?;
+        self.require_not_borrowed(var, span)?;
+        self.record_change(var);
+        self.store(var, &loans)
+    }
+
+    /// Notes that `loans` may now be held by `var` and by what it refers to.
+    fn store(&mut self, var: VarId, loans: &Loans) -> Check {
+        if loans.is_empty() {
+            return Ok(());
+        }
+        let mut reached = vec![var];
+        let mut next = 0;
+        while let Some(&var) = reached.get(next) {
+            next += 1;
+            for loan in self.held_by(var) {
+                if loan.is_mut && !reached.contains(&loan.var) {
+                    reached.push(loan.var);
                 }
             }
+        }
+        for var in reached {
+            self.require_storable(var, loans)?;
+            self.state.held.entry(var).or_default().extend(loans);
+        }
+        Ok(())
+    }
+
+    fn record_change(&mut self, var: VarId) {
+        if self.is_outside_function(var) {
+            self.effects.changed.insert(self.name(var));
+        }
+    }
+
+    fn require_not_moved(&mut self, var: VarId, span: Span) -> Check {
+        if self.is_outside_function(var) {
+            self.effects.used.insert(self.name(var));
+        }
+        match self.state.moved.get(&var) {
+            Some(&moved_at) => Err(BorrowError::UseAfterMove { name: self.name(var), span, moved_at }),
+            None => Ok(()),
+        }
+    }
+
+    // --- Expressions ---------------------------------------------------------
+
+    fn element_type(&self, list: &Expr) -> Type {
+        match without_reference(self.program.type_of(list)) {
+            Type::Soochi(element) => (**element).clone(),
             _ => Type::Unknown,
         }
+    }
+
+    /// Finds the variable that `expr` is a part of, evaluating the rest of it.
+    fn place(&mut self, expr: &Expr) -> Check<Place> {
+        let is_reference = self.program.type_of(expr).is_reference();
+        match &expr.kind {
+            ExprKind::Identifier(name) => {
+                let var = self.find(name);
+                let owned = var.is_none_or(|var| self.variables[var].owned);
+                Ok(Place { var, behind_reference: is_reference || !owned, loans: Loans::new() })
+            }
+            ExprKind::FieldAccess { target, .. } => {
+                let mut place = self.place(target)?;
+                place.behind_reference |= is_reference;
+                Ok(place)
+            }
+            ExprKind::Index { target, index } => {
+                let mut place = self.place(target)?;
+                self.look_at(index)?;
+                place.behind_reference |= is_reference;
+                Ok(place)
+            }
+            _ => Ok(Place { var: None, behind_reference: is_reference, loans: self.take(expr)? }),
+        }
+    }
+
+    /// Reads `expr` without taking its value.
+    fn look_at(&mut self, expr: &Expr) -> Check {
+        match &expr.kind {
+            ExprKind::Identifier(_) | ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
+                let place = self.place(expr)?;
+                self.temporaries.extend(&place.loans);
+                match place.var {
+                    Some(var) => self.require_not_moved(var, expr.span),
+                    None => Ok(()),
+                }
+            }
+            _ => {
+                let loans = self.take(expr)?;
+                self.temporaries.extend(&loans);
+                Ok(())
+            }
+        }
+    }
+
+    /// Borrows `expr` and returns what the reference leads to.
+    fn borrow(&mut self, expr: &Expr, is_mut: bool, span: Span) -> Check<Loans> {
+        let place = self.place(expr)?;
+        let Some(var) = place.var else {
+            if place.behind_reference {
+                return Ok(place.loans);
+            }
+            // The value needs a place to stay: until the end of this block.
+            let temporary = self.define(TEMPORARY, self.program.type_of(expr).clone(), true);
+            self.borrowed_at.insert(temporary, span);
+            let mut loans = place.loans;
+            self.state.held.insert(temporary, loans.clone());
+            loans.insert(Loan { var: temporary, is_mut, outlives_var: false });
+            return Ok(loans);
+        };
+
+        if self.is_outside_function(var) {
+            let name = self.name(var);
+            self.effects.used.insert(name.clone());
+            *self.effects.borrowed.entry(name.clone()).or_default() |= is_mut;
+            if is_mut {
+                self.effects.changed.insert(name);
+            }
+        }
+        if self.state.moved.contains_key(&var) {
+            return Err(BorrowError::BorrowMoved { name: self.name(var), span });
+        }
+        let mut loans = self.held_by(var);
+        if matches!(self.variables[var].ty, Type::Reference(_)) {
+            // A copy of the reference, which does not depend on the variable.
+            return Ok(loans);
+        }
+        let (mut shared, mut mutable) = (false, false);
+        for loan in self.loans_of(var) {
+            shared |= !loan.is_mut;
+            mutable |= loan.is_mut;
+        }
+        let name = self.name(var);
+        match (is_mut, shared, mutable) {
+            (true, true, _) => return Err(BorrowError::MutBorrowWhileImmutablyBorrowed { name, span }),
+            (true, _, true) => return Err(BorrowError::AlreadyMutablyBorrowed { name, span }),
+            (false, _, true) => return Err(BorrowError::BorrowWhileMutablyBorrowed { name, span }),
+            _ => {}
+        }
+        self.borrowed_at.insert(var, span);
+        loans.insert(Loan { var, is_mut, outlives_var: place.behind_reference });
+        Ok(loans)
+    }
+
+    /// Takes the value of `expr` where one of type `expected` is needed, and
+    /// returns the references in it. An argument that is a चलऋण is lent again
+    /// (`lend`) and stays usable after the call.
+    fn take_as(&mut self, expr: &Expr, expected: &Type, lend: bool) -> Check<Loans> {
+        let ty = self.program.type_of(expr);
+        if matches!(expected, Type::Reference(_)) && !ty.is_reference() {
+            return self.borrow(expr, false, expr.span);
+        }
+        if lend && matches!(expr.kind, ExprKind::Identifier(_)) && matches!(ty, Type::MutReference(_)) {
+            return self.borrow(expr, true, expr.span);
+        }
+        let loans = self.take(expr)?;
+        Ok(if self.program.holds_references(expected) { loans } else { Loans::new() })
+    }
+
+    /// Takes the value of `expr`, moving it if it is not copied, and returns the
+    /// references in it.
+    fn take(&mut self, expr: &Expr) -> Check<Loans> {
+        let outer_temporaries = self.temporaries.len();
+        let loans = self.take_value(expr)?;
+        self.temporaries.truncate(outer_temporaries);
+        Ok(if self.program.holds_references(self.program.type_of(expr)) { loans } else { Loans::new() })
+    }
+
+    fn take_value(&mut self, expr: &Expr) -> Check<Loans> {
+        let program = self.program;
+        match &expr.kind {
+            ExprKind::DevanagariInteger(..)
+            | ExprKind::DevanagariFloat(..)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BoolLiteral(_) => Ok(Loans::new()),
+            ExprKind::Identifier(name) => {
+                let Some(var) = self.find(name) else { return Ok(Loans::new()) };
+                self.take_variable(var, program.type_of(expr), expr.span)
+            }
+            ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
+                let place = self.place(expr)?;
+                if let Some(var) = place.var {
+                    self.require_not_moved(var, expr.span)?;
+                }
+                let ty = program.type_of(expr);
+                if !is_copied(ty) && *ty != Type::Sutra && (place.var.is_some() || place.behind_reference) {
+                    let name = place.var.map_or(TEMPORARY.to_string(), |var| self.name(var));
+                    return Err(BorrowError::MoveOutOfPart { name, span: expr.span });
+                }
+                let mut loans = place.loans;
+                loans.extend(place.var.map(|var| self.held_by(var)).unwrap_or_default());
+                Ok(loans)
+            }
+            ExprKind::Borrow { is_mut, expr: inner } => self.borrow(inner, *is_mut, expr.span),
+            ExprKind::Unary { expr: inner, .. } => {
+                self.look_at(inner)?;
+                Ok(Loans::new())
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.look_at(left)?;
+                self.look_at(right)?;
+                Ok(Loans::new())
+            }
+            ExprKind::ArrayLiteral(elements) => {
+                let ty = self.element_type(expr);
+                self.take_all(elements.iter().map(|element| (element, ty.clone())))
+            }
+            ExprKind::StructInit { name, fields } => self.take_all(
+                fields.iter().map(|(field, value)| (value, program.field(name, field).cloned().unwrap_or(Type::Unknown))),
+            ),
+            ExprKind::Call { callee, args } => match program.function(callee) {
+                Some(signature) => self.call((None, callee.clone()), None, args, signature, expr.span),
+                None => self.call_builtin(callee, args, expr.span),
+            },
+            ExprKind::MethodCall { target, method, args } => {
+                let Type::Struct(structure) = without_reference(program.type_of(target)) else {
+                    return Ok(Loans::new());
+                };
+                match program.method(structure, method) {
+                    Some(signature) => {
+                        self.call((Some(structure.clone()), method.clone()), Some(target), args, signature, expr.span)
+                    }
+                    None => Ok(Loans::new()),
+                }
+            }
+        }
+    }
+
+    fn take_variable(&mut self, var: VarId, ty: &Type, span: Span) -> Check<Loans> {
+        let owned = self.variables[var].owned;
+        if is_copied(ty) || (!owned && *ty == Type::Sutra) {
+            self.require_not_moved(var, span)?;
+            return Ok(self.held_by(var));
+        }
+        if self.state.moved.get(&var) == Some(&span) {
+            return Err(BorrowError::MoveInLoop { name: self.name(var), span });
+        }
+        self.require_not_moved(var, span)?;
+        if !owned {
+            return Err(BorrowError::MoveOutOfPart { name: self.name(var), span });
+        }
+        if self.loans_of(var).next().is_some() {
+            return Err(BorrowError::MoveWhileBorrowed { name: self.name(var), span });
+        }
+        self.state.moved.insert(var, span);
+        Ok(self.state.held.remove(&var).unwrap_or_default())
+    }
+
+    /// Takes several values that go into one.
+    fn take_all<'e>(&mut self, values: impl Iterator<Item = (&'e Expr, Type)>) -> Check<Loans> {
+        let mut all = Loans::new();
+        for (value, ty) in values {
+            let loans = self.take_as(value, &ty, false)?;
+            self.temporaries.extend(&loans);
+            all.extend(loans);
+        }
+        Ok(all)
+    }
+
+    fn call_builtin(&mut self, callee: &str, args: &[Expr], span: Span) -> Check<Loans> {
+        match (callee, args) {
+            ("सूची_संयोजय", [list, item]) => {
+                let loans = self.take_as(item, &self.element_type(list), false)?;
+                self.temporaries.extend(&loans);
+                if let Some(var) = self.place(without_borrow(list))?.var {
+                    self.change_part(var, loans, span)?;
+                }
+            }
+            ("सूची_सृज", [size, item]) => {
+                self.look_at(size)?;
+                if *self.program.type_of(item) == Type::Sutra {
+                    self.look_at(item)?;
+                } else {
+                    self.take(item)?;
+                }
+            }
+            // The others only look at their arguments.
+            _ => {
+                for arg in args {
+                    self.look_at(arg)?;
+                }
+            }
+        }
+        Ok(Loans::new())
+    }
+
+    fn call(
+        &mut self,
+        callee: Callable,
+        target: Option<&Expr>,
+        args: &[Expr],
+        signature: &FuncSignature,
+        span: Span,
+    ) -> Check<Loans> {
+        let first_temporary = self.temporaries.len();
+        let returns_references = self.program.holds_references(&signature.return_type);
+        let (receiver_type, params) = match target {
+            Some(_) => (signature.params.first(), &signature.params[1..]),
+            None => (None, &signature.params[..]),
+        };
+
+        let mut passed = Vec::new();
+        for (arg, ty) in args.iter().zip(params) {
+            let loans = self.take_as(arg, ty, true)?;
+            self.temporaries.extend(&loans);
+            passed.push((ty, loans));
+        }
+        // The receiver is borrowed only now, so that the arguments can read it.
+        if let (Some(target), Some(ty)) = (target, receiver_type) {
+            let is_mut = matches!(ty, Type::MutReference(_));
+            if is_mut || returns_references {
+                let loans = self.borrow(target, is_mut, target.span)?;
+                self.temporaries.extend(&loans);
+                passed.push((ty, loans));
+            } else {
+                self.look_at_receiver(target, first_temporary)?;
+            }
+        }
+
+        // A function can store a reference it gets wherever a चलऋण leads.
+        for (i, (ty, loans)) in passed.iter().enumerate() {
+            if matches!(ty, Type::MutReference(inner) if self.program.holds_references(inner)) {
+                let others: Loans =
+                    passed.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, (_, loans))| loans).copied().collect();
+                for loan in loans.iter().filter(|loan| loan.is_mut) {
+                    self.store(loan.var, &others)?;
+                }
+            }
+        }
+
+        let mut result = self.apply_effects(&callee, span)?;
+        self.effects.calls.insert(callee);
+        for (_, loans) in passed {
+            result.extend(loans);
+        }
+        Ok(if returns_references { result } else { Loans::new() })
+    }
+
+    /// A method that only reads its value may run while the value is lent out,
+    /// but must not get it as चलऋण in another argument.
+    fn look_at_receiver(&mut self, target: &Expr, first_argument: usize) -> Check {
+        let last_argument = self.temporaries.len();
+        let place = self.place(target)?;
+        let Some(var) = place.var else { return Ok(()) };
+        self.require_not_moved(var, target.span)?;
+        let arguments = &self.temporaries[first_argument..last_argument];
+        if arguments.iter().any(|loan| loan.var == var && loan.is_mut) {
+            return Err(BorrowError::BorrowWhileMutablyBorrowed { name: self.name(var), span: target.span });
+        }
+        Ok(())
+    }
+
+    /// Checks what a function does with top-level variables against their state
+    /// at the call, and returns the references to them that it may return.
+    fn apply_effects(&mut self, callee: &Callable, span: Span) -> Check<Loans> {
+        let effects = self.all_effects.get(callee).cloned().unwrap_or_default();
+        for name in &effects.used {
+            if let Some(var) = self.find_top_level(name) {
+                self.require_not_moved(var, span)?;
+            }
+        }
+        for name in &effects.changed {
+            if let Some(var) = self.find_top_level(name) {
+                self.require_not_borrowed(var, span)?;
+            }
+        }
+        let borrowed = effects.borrowed.iter().filter_map(|(name, &is_mut)| Some((self.find_top_level(name)?, is_mut)));
+        Ok(borrowed.map(|(var, is_mut)| Loan { var, is_mut, outlives_var: false }).collect())
     }
 }
 
@@ -480,11 +885,8 @@ mod tests {
         let tokens = Lexer::new(code).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
 
-        let mut tc = TypeChecker::new();
-        tc.check_program(&program).unwrap();
-
-        let mut bc = BorrowChecker::new();
-        assert!(bc.check_program(&program).is_ok());
+        let typed = TypeChecker::new().check(&program).unwrap();
+        assert!(check_ownership(&typed).is_ok());
     }
 
     #[test]
@@ -499,8 +901,8 @@ mod tests {
         let tokens = Lexer::new(code).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
 
-        let mut bc = BorrowChecker::new();
-        let err = bc.check_program(&program).unwrap_err();
+        let typed = TypeChecker::new().check(&program).unwrap();
+        let err = check_ownership(&typed).unwrap_err();
         match err {
             BorrowError::UseAfterMove { name, .. } => {
                 assert_eq!(name, "सूत्र१");
@@ -521,8 +923,8 @@ mod tests {
         let tokens = Lexer::new(code).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
 
-        let mut bc = BorrowChecker::new();
-        let err = bc.check_program(&program).unwrap_err();
+        let typed = TypeChecker::new().check(&program).unwrap();
+        let err = check_ownership(&typed).unwrap_err();
         match err {
             BorrowError::MutBorrowWhileImmutablyBorrowed { name, .. } => {
                 assert_eq!(name, "क");
@@ -553,8 +955,8 @@ mod tests {
 "#;
         let tokens = Lexer::new(code).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
-        let mut bc = BorrowChecker::new();
-        assert!(bc.check_program(&program).is_ok());
+        let typed = TypeChecker::new().check(&program).unwrap();
+        assert!(check_ownership(&typed).is_ok());
     }
 
     #[test]
@@ -572,8 +974,8 @@ mod tests {
 "#;
         let tokens = Lexer::new(code).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
-        let mut bc = BorrowChecker::new();
-        let err = bc.check_program(&program).unwrap_err();
+        let typed = TypeChecker::new().check(&program).unwrap();
+        let err = check_ownership(&typed).unwrap_err();
         match err {
             BorrowError::UseAfterMove { name, .. } => {
                 assert_eq!(name, "स१");
