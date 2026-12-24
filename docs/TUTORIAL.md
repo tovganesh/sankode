@@ -2,7 +2,7 @@
 
 > **A Comprehensive Guide to Learning and Using the Sankode Programming Language**
 
-Welcome to **Sankode** (सङ्कोड) — a systems and scripting programming language designed from first principles with **classical Sanskrit** keywords, pure **Devanagari numerals** (`०`-`९`), a **brace-free syntax** (no `{ }`), and a **Rust-inspired affine ownership memory model**.
+Welcome to **Sankode** (सङ्कोड) — an experimental programming language with **Sanskrit** keywords, **Devanagari numerals** (`०`-`९`), a **brace-free syntax** (no `{ }`), and a simplified, **Rust-inspired ownership check**. The [technical report](../paper/sankode.pdf) describes its design, measurements, and known limitations.
 
 ---
 
@@ -25,20 +25,20 @@ Welcome to **Sankode** (सङ्कोड) — a systems and scripting programm
 
 ## १. दर्शनम् (Philosophy & Core Invariants)
 
-Sankode is built on four non-negotiable architectural principles:
+Sankode is built on four design principles:
 
 | सिद्धान्तः (Principle) | विवरणम् (Description) |
 |---|---|
-| **शुद्ध-देवनागरी (Pure Devanagari)** | All keywords, identifiers, string literals, and numerals (`०`, `१`, `२`...`९`) are in Devanagari. ASCII digits (`0-9`) are rejected by the compiler. |
+| **देवनागरी-लिपिः (Devanagari Script)** | Keywords and numerals (`०`, `१`, `२`...`९`) are in Devanagari. ASCII digits (`0-9`) are rejected by the compiler. Identifiers are in Devanagari by convention; Latin identifiers are also accepted. |
 | **बन्धनाभावः (Zero Braces `{ }`)** | Blocks never use curly braces `{ }`. Blocks begin with declarations and close deterministically with `इति` (*iti*). |
 | **दण्ड-विरामः (Danda Termination)** | Statements terminate with a single Sanskrit Danda `।` (Purna Virama). Semicolons (`;`) are forbidden. Comments are wrapped with double Dandas `॥ ... ॥`. |
-| **स्मृति-सुरक्षा (Affine Memory Safety)** | Variables have strict ownership semantics. Value passing moves ownership unless explicitly borrowed via `ऋण` (*rina* - immutable) or `चलऋण` (*chalarina* - mutable). |
+| **स्वामित्वम् (Ownership)** | Scalars are copied. Passing a string, list, or structure moves it unless explicitly borrowed via `ऋण` (*rina* - immutable) or `चलऋण` (*chalarina* - mutable). |
 
 ---
 
 ## २. लेखन-पद्धतिः (How to Write: Phonetic Input & IME)
 
-You can write Sankode using any standard Devanagari keyboard (InScript or Google Input Tools). Additionally, Sankode includes **`sankode-ime`**, a high-performance phonetic transliterator based on ITRANS:
+You can write Sankode using any standard Devanagari keyboard (InScript or Google Input Tools). Additionally, Sankode includes **`sankode-ime`**, a phonetic transliterator similar to ITRANS:
 
 ### Quick Transliteration Reference:
 
@@ -230,7 +230,9 @@ Fields are initialized using named fields (`क्षेत्र: मान`):
 
 ## ९. स्वामित्वम् ऋणं च (Ownership & Borrowing)
 
-Sankode incorporates Rust's affine type system to guarantee memory safety at compile time without a garbage collector:
+Sankode has a simplified ownership check inspired by Rust. It finds common mistakes at compile time, such as using a value after it has been moved.
+
+> **Note:** This check is not a guarantee of memory safety. It accepts some programs that Rust would reject: moving a value inside a loop, moving a value while it is borrowed, and returning a reference to a local variable. None of these leads to a memory error at present, but only because the interpreter uses reference counting and native binaries never free memory.
 
 ### 9.1 Move Semantics (स्वामित्व-हस्तान्तरणम्)
 Assigning a non-copy value or passing it to another function transfers ownership:
@@ -254,7 +256,9 @@ Instead of moving ownership, you can borrow values:
 **Borrow Rules**:
 1. You may have any number of immutable references (`ऋण`).
 2. OR you may have exactly one mutable reference (`चलऋण`).
-3. You can never have both simultaneously!
+3. You cannot have both at the same time.
+
+A borrow bound to a variable lasts until the end of the function, and not until its last use as in Rust.
 
 ```sankode
 क्रिया मुख्य() -> रिक्त
@@ -271,24 +275,26 @@ Instead of moving ownership, you can borrow values:
 The Sankode repository provides three execution modes:
 
 ### 10.1 The Native Compiler Toolchain (`sankode`)
-Validates types, checks ownership, and compiles/executes programs at native machine speed via the Ahead-Of-Time (AOT) C99 backend:
+Checks types and ownership, and then either runs the program with an interpreter (`run`) or compiles it to a native binary by generating C (`build`, `run --native`). Native compilation needs a C compiler: MSVC, GCC, or Clang. Only MSVC has been tested so far.
 ```bash
 # Verify static types and borrowing rules without running
 cargo run -p sankode-cli -- check examples/नमस्ते_जगत्.सङ्
 
-# Build an optimized native executable (10x-50x faster than Python):
+# Build a native executable:
 cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ् -o target/shakuntala_relu.exe
 ./target/shakuntala_relu.exe
 
-# Run with on-the-fly AOT native compilation:
+# Compile and run in one step:
 cargo run -p sankode-cli -- run --native examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्
 
-# Emit clean, standalone C99 source code:
+# Emit the generated C source code:
 cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ् --emit-c
 
 # Run via interpreter:
 cargo run -p sankode-cli -- run examples/नमस्ते_जगत्.सङ्
 ```
+
+On the programs measured in the [technical report](../paper/sankode.pdf), native binaries are 4 to 80 times faster than the interpreter. Compared to Python, they range from about 9 times faster (the ReLU network) to about 1.6 times slower (the bigram model). Native binaries do not free memory, so long-running programs are not practical yet.
 
 ### 10.2 The Dynamic Scripting Engine (`sanskript`)
 A Python-inspired interpreter that executes top-level code directly:
@@ -308,14 +314,14 @@ Inside the REPL:
 - Type `विराम` or `exit` to exit.
 
 ### 10.3 Sankode Studio IDE (`sankode-studio`)
-A lightweight, modern web IDE with built-in runtime engines:
+A small browser-based editor, served locally:
 ```bash
 cargo run -p sankode-studio
 # Alternatively:
 cargo run -p sankode-cli -- studio
 ```
 Features:
-- **Dual Execution**: Run in either compiled `sankode` mode (with strict type & borrow checking) or rapid `sanskript` mode.
+- **Dual Execution**: Run in either `sankode` mode (with type and borrow checking) or `sanskript` mode (without the static checks). Both use the interpreter.
 - **Deep Diagnostics**: Inspect the live Token stream and AST tree for any program.
 - **Phonetic Transliteration**: Type `kriya mukhya() |` and see it transform into `क्रिया मुख्य() ।` in real time.
 
@@ -393,7 +399,7 @@ Features:
 
 ## १२. उन्नत-विषयाः: सूचयः, गणितम्, बृहद्-भाषा-प्रतिरूपम् (Advanced: Lists, Math & LLMs)
 
-Sankode supports dynamic data structures and mathematical built-in functions suitable for tensor math, scientific computation, and machine learning models without sacrificing type safety or ownership invariants.
+Sankode has dynamic lists and mathematical built-in functions, which are enough to write small numerical programs such as the language models below.
 
 ### १२.१ सूचयः (Lists & Arrays: `सूची` / `[T]`)
 
@@ -401,7 +407,7 @@ Sankode provides first-class dynamic lists with Devanagari bracket syntax:
 
 ```sankode
 ॥ सूची-निर्माणं सूचकीकरणं च ॥
-मान सारणी = [१०, २०, ३०, ४०]।
+मान विकार्य सारणी = [१०, २०, ३०, ४०]।
 मुद्रय("प्रथमः मानः = ", सारणी[०])।
 सारणी[०] = ९९।
 मुद्रय("परिवर्तितः मानः = ", सारणी[०])।
@@ -448,9 +454,9 @@ For loss calculation, probabilities, and normalizations:
 
 ### १२.४ बृहद्-भाषा-प्रतिरूपम् (Building an LLM from Scratch: Abhijnanasakuntalam)
 
-In `examples/शाकुन्तल_भाषा_प्रतिरूप.सङ्`, Sankode implements a complete character-level autoregressive language model trained from scratch on Mahakavi Kalidasa's classical drama *Abhijnanasakuntalam* (*अभिज्ञानशाकुन्तलम्*):
+In `examples/शाकुन्तल_भाषा_प्रतिरूप.सङ्`, Sankode implements a small character-level bigram language model built from four verses of Mahakavi Kalidasa's classical drama *Abhijnanasakuntalam* (*अभिज्ञानशाकुन्तलम्*). It is a test program, and is not meant to be a useful language model:
 
-1. **यादृच्छिक_यन्त्र (PRNG)**: A 64-bit Linear Congruential Generator producing pseudo-random floats in [0.0, 1.0).
+1. **यादृच्छिक_यन्त्र (PRNG)**: A 31-bit Linear Congruential Generator producing pseudo-random floats in [0.0, 1.0).
 2. **शब्दावली (Tokenizer & Vocabulary)**: Parses the corpus into unique characters, builds forward and reverse token maps.
 3. **भाषा_प्रतिरूप (Autoregressive Language Model)**:
    - Allocates a dynamic transition matrix (2D tensor `सूची_सृज(आकार * आकार, ०.०)`).
@@ -465,7 +471,7 @@ cargo run -p sankode-cli -- run examples/शाकुन्तल_भाषा_�
 
 ### १२.५ सम्पूर्ण-शाकुन्तल-प्रतिरूपम् (Full Pipeline: File Corpus, Weight Persistence & Inference)
 
-The advanced pipeline in `examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्` demonstrates production-style machine learning workflow:
+The advanced pipeline in `examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्` demonstrates the complete sequence of steps, from reading the text to generating from saved weights:
 1. **Corpus File**: Reads 3,391 characters of Kalidasa's *Abhijnanasakuntalam* from `examples/अभिज्ञानशाकुन्तलम्_मूलम्.पाठ` using `संचिका_पठ`.
 2. **Model Training**: Trains autoregressive bigram transition weights over a 54-token vocabulary.
 3. **Weight Persistence**: Serializes the trained float matrix using `सूची_संयोग` and saves weights to `examples/शाकुन्तल_प्रतिरूप.भार` using `संचिका_लेख`.
@@ -474,39 +480,39 @@ The advanced pipeline in `examples/शाकुन्तल_सम्पूर�
 
 #### Running the Full Pipeline:
 ```bash
-# Run with compiled binary toolchain
+# Run with the interpreter, after the static checks
 cargo run -p sankode-cli -- run examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
 
-# Or run with dynamic Sanskript runner
+# Or run with Sanskript (no static checks)
 cargo run -p sanskript -- examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
 ```
 
 
 ### १२.७ ऋजु-भाषा-प्रतिरूपम् (ReLU Neural Network Language Model)
 
-Extending beyond linear n-gram transitions, `examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्` implements a complete **Multi-Layer Perceptron (MLP)** character-level neural language model:
+`examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्` implements inference for a small **Multi-Layer Perceptron (MLP)** character-level language model. The weights are read from a file supplied with the source; training is not carried out in Sankode:
 
 1. **Layer 1 Projection**: Multiplies the input character embedding by weight matrix `भार_१` ($H \times V$) and adds bias `पक्षपात_१` ($H$).
 2. **ReLU Activation (`रेलू`)**: Applies the native `रेलू` built-in procedure to extract sparse, non-linear hidden representations.
 3. **Layer 2 Logits**: Projects the hidden state $h$ to vocabulary logits using `भार_२` ($V \times H$) and bias `पक्षपात_२` ($V$).
 4. **Softmax Temperature Scaling**: Computes normalized categorical probabilities with configurable sampling temperature.
 5. **Loss & Perplexity**: Evaluates Negative Log-Likelihood cross-entropy loss (`२.५६५५`) and perplexity (`१३.००६९`).
-6. **Multi-Section Weight Persistence**: Saves and restores model parameters to/from `examples/शाकुन्तल_ऋजु_प्रतिरूप.भार` using `===खण्ड===` delimiters.
+6. **Multi-Section Weight File**: Reads the model parameters from `examples/शाकुन्तल_ऋजु_प्रतिरूप.भार` using `===खण्ड===` delimiters.
 
 ```bash
-# Verify static safety
+# Run the static checks only
 cargo run -p sankode-cli -- check examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्
 
-# Run with compiled toolchain
+# Run with the interpreter, after the static checks
 cargo run -p sankode-cli -- run examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्
 
-# Run with Sanskript dynamic script runner
+# Run with Sanskript (no static checks)
 cargo run -p sanskript -- examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्
 ```
 
 ### १२.८ लयः - प्रणाली-१ द्रुत-निर्णय-यन्त्रम् (Laya: Fast System 1 Decision Engine)
 
-Inspired by **[NandhaKishorM/laya](https://github.com/NandhaKishorM/laya)**, this advanced example demonstrates a high-performance, non-autoregressive **System 1 Decision Engine** written in 100% authentic Devanagari Sankode.
+Inspired by **[NandhaKishorM/laya](https://github.com/NandhaKishorM/laya)**, this example illustrates the structure of a non-autoregressive **System 1 Decision Engine** in Sankode. It scores options by matching keywords; it does not contain or run a neural model.
 
 ```sankode
 ॥ लयः - बहुभाषिक-प्रणाली-१ द्रुत-निर्णय-यन्त्रम् ॥
@@ -520,24 +526,24 @@ Inspired by **[NandhaKishorM/laya](https://github.com/NandhaKishorM/laya)**, thi
 ```
 
 #### १. दर्शनम् (Cognitive Architecture: System 1 vs. System 2)
-- **System 1 (प्रणाली १)**: Fast, intuitive, non-autoregressive decision making (< 1 ms in compiled Sankode, ~33 ms in neural checkpoints). Evaluates structured questions in a single forward pass without multi-token decoding or hallucination.
+- **System 1 (प्रणाली १)**: Fast, non-autoregressive decision making. Each structured question is answered by scoring a fixed set of options, without generating text.
 - **System 2 (प्रणाली २)**: Deliberate, multi-step autoregressive text generation (such as the Shakuntala LLM).
 
-#### २. उप-मिलीसेकण्ड-लिपि-मार्गणम् (Sub-millisecond Script Routing)
-The `मार्गक` (Router) examines Unicode script blocks (Devanagari `U+0900..U+097F` vs. Latin) in microseconds:
-- **`बहुभाषिक` (Multilingual / mmBERT)**: Automatically selected whenever non-Latin Devanagari characters are detected, avoiding the catastrophic collapse of English-only models on Indic text.
+#### २. लिपि-मार्गणम् (Script Routing)
+The `मार्गक` (Router) examines Unicode script blocks (Devanagari `U+0900..U+097F` vs. Latin) and names the model that would suit the text. The models themselves are not called:
+- **`बहुभाषिक` (Multilingual / mmBERT)**: Selected when more than 10% of the characters are Devanagari.
 - **`आङ्ग्ल` (English / ModernBERT)**: Selected for Latin-script text.
-- Outputs rich telemetry explaining the decision reason, detected script, and character fraction.
+- Prints the reason for the decision, the detected script, and the character fraction.
 
 #### ३. त्रिविध-प्रश्नाः (Typed Decisions Framework)
 1. **`विकल्प` (Choice - QType 0)**: Multi-class categorical decision against semantic rubrics (e.g. support ticket intent: `शुल्क_व्यवस्था`, `तान्त्रिक_सहायता`, `सेवा_त्यागः`, `सामान्य_जिज्ञासा`).
-2. **`क्रमाङ्क` (Score - QType 1)**: Calibrated ordinal grading on a 0..3 scale (e.g. frustration level: `०_शान्त`, `१_चिन्तित`, `२_कुपित`, `३_अत्यन्त_क्रुद्ध`).
+2. **`क्रमाङ्क` (Score - QType 1)**: Ordinal grading on a 0..3 scale (e.g. frustration level: `०_शान्त`, `१_चिन्तित`, `२_कुपित`, `३_अत्यन्त_क्रुद्ध`).
 3. **`नौल` (Noul - QType 2)**: Boolean determination (e.g. `अत्यावश्यकम्` [is urgent?], `त्याग_भयः` [churn threat?], `शुल्क_याचना` [refund requested?]).
 
-#### ४. सम्भावना-समायोजनम् (Softmax Calibration & Brier Score)
-Evaluates affinity scores across options in a single pass, applies temperature-scaled Softmax:
+#### ४. सम्भावना-समायोजनम् (Softmax & Brier-style Score)
+Adds up the keyword matches for each option and applies a temperature-scaled Softmax:
 $$P(i) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}$$
-and computes the strictly proper calibration score (**Brier Score**):
+and computes a Brier-style score from the largest probability. As this does not use the correct answers, it does not measure calibration:
 $$\text{Brier} = (1 - P_{\text{max}})^2$$
 
 #### ५. चालन-निर्देशाः (Running & Compiling)
@@ -545,7 +551,7 @@ $$\text{Brier} = (1 - P_{\text{max}})^2$$
 # Run with interpreter
 cargo run -p sankode-cli -- run examples/लय_द्रुत_निर्णय.सङ्
 
-# Compile to optimized native binary (AOT)
+# Compile to a native binary
 cargo run -p sankode-cli -- build examples/लय_द्रुत_निर्णय.सङ् -o target/laya_engine.exe
 ./target/laya_engine.exe
 
@@ -556,18 +562,18 @@ python examples/comparative/laya_decision_engine.py
 
 ### १२.६ तुलनात्मक-बोधः (Comparative Implementations: Sankode vs. Python vs. C)
 
-To facilitate comparative understanding for engineers coming from C and Python backgrounds, the complete LLM implementation has also been authored in **Python** and **C99/C11** inside [`examples/comparative/`](../examples/comparative/):
+To facilitate comparative understanding for engineers coming from C and Python backgrounds, the bigram model has also been written in **Python** and **C99/C11** inside [`examples/comparative/`](../examples/comparative/):
 
-- **Pure Devanagari Sankode**: [`examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्`](../examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्)
+- **Sankode**: [`examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्`](../examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्)
 - **Python Reference**: [`examples/comparative/shakuntala_llm.py`](../examples/comparative/shakuntala_llm.py)
 - **C Reference**: [`examples/comparative/shakuntala_llm.c`](../examples/comparative/shakuntala_llm.c)
 - **Detailed Comparative Analysis & Matrix**: [`examples/comparative/README.md`](../examples/comparative/README.md)
 
 #### Key Architectural Observations
 
-1. **Memory Safety & Ownership (`स्वामित्वम्`)**:
-   - **Sankode**: Compile-time affine ownership system prevents memory leaks and data races with zero garbage collection pauses.
-   - **Python**: Relies on reference counting and a cyclic garbage collector, trading predictable execution latency for programmer convenience.
+1. **Memory & Ownership (`स्वामित्वम्`)**:
+   - **Sankode**: A simplified compile-time ownership check, which is not a guarantee of memory safety. The interpreter uses reference counting. Native binaries have no garbage collection pauses, but never free memory.
+   - **Python**: Relies on reference counting and a cyclic garbage collector, so memory is managed automatically at run time.
    - **C**: Manual allocation via `calloc()` and `free()`, requiring rigorous manual tracking of memory lifetimes.
 
 2. **Native Unicode Strings (`सूत्रम्`)**:
@@ -575,8 +581,8 @@ To facilitate comparative understanding for engineers coming from C and Python b
    - **Sankode** provides first-class Unicode character indexing, slicing, splitting (`सूत्र_विभाजय`), and join operations (`सूची_संयोग`).
    - **C** requires explicit UTF-8 byte boundary decoding (`utf8_char_len`) and platform-specific wide-character file opening APIs (`_wfopen` on Windows).
 
-3. **Bit-Exact Algorithmic Parity**:
-   - All three implementations share the identical 31-bit Linear Congruential Generator (` बीज = (बीज * १६६४५२५ + १०१३९०४२२३) % २१४७४८३६४८ `), Laplace transition smoothing, Negative Log-Likelihood cross-entropy loss, and temperature-scaled softmax generation.
+3. **Agreement Between Implementations**:
+   - All three implementations share the identical 31-bit Linear Congruential Generator (` बीज = (बीज * १६६४५२५ + १०१३९०४२२३) % २१४७४८३६४७ `), Laplace transition smoothing, Negative Log-Likelihood cross-entropy loss, and temperature-scaled softmax generation.
    - Loss: **`२.७६२३`** (Sankode) = **`2.7623`** (Python) = **`2.7623`** (C).
    - Perplexity: **`१५.८३६७`** (Sankode) = **`15.8367`** (Python) = **`15.8367`** (C).
 

@@ -1,6 +1,6 @@
 # सङ्कोड (Sankode)
 
-> **A Pure Devanagari-Native Systems Programming Language, Memory-Safe Compiler, Scripting Runtime, and Bespoke IDE.**
+> **An experimental programming language with Devanagari syntax, with an interpreter, a native compiler (via C), a scripting runtime, and a browser-based editor.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://img.shields.io/badge/status-active%20development-orange.svg)]()
@@ -9,15 +9,15 @@
 
 ## 🌟 Vision
 
-**Sankode** (सङ्कोड) is a compiled, strongly typed, memory-safe programming language where the syntax, keywords, identifiers, and literals are authored entirely in **Devanagari script**. 
+**Sankode** (सङ्कोड) is an experimental, statically checked programming language whose keywords, numerals, and block structure are written in **Devanagari script**. The design, measurements, and known limitations are described in the [technical report](paper/sankode.pdf).
 
-- **Pure Devanagari**: Keywords (`क्रिया`, `मान`, `यदि`, `इति`), identifiers, and numerals (`०`, `१`, `२`...`९`).
+- **Devanagari Syntax**: Keywords (`क्रिया`, `मान`, `यदि`, `इति`), numerals (`०`, `१`, `२`...`९`), and identifiers. Latin identifiers are also accepted.
 - **No Curly Braces (`{ }`)**: Blocks are delimited using classical Sanskrit markers (`इति`) and statements with Danda (`।`).
-- **Rust-like Memory Safety**: Compile-time affine ownership (`स्वामित्व`), borrowing (`ऋण`), and lifetimes (`आयुः`) with zero runtime garbage-collection pauses.
+- **Rust-inspired Ownership**: A simplified compile-time check of moves (`स्वामित्व`) and borrows (`ऋण`, `चलऋण`). It helps in finding mistakes, but is not a guarantee of memory safety (see [Limitations](#-limitations)).
 - **Dual Runtime**:
-  - `sankode`: Native AOT compiled binary toolchain.
-  - `sanskript`: Dynamic Python-like scripting interpreter and interactive REPL (`सङ्वादक`).
-- **Sankode Studio**: Minimalist IDE with integrated phonetic typing (Roman to Devanagari on the fly).
+  - `sankode`: Statically checked programs, run by an interpreter or compiled to a native binary by generating C.
+  - `sanskript`: Python-like scripting mode and interactive REPL (`सङ्वादक`), which uses the same interpreter without the static checks.
+- **Sankode Studio**: Small browser-based editor, served locally, with integrated phonetic typing (Roman to Devanagari on the fly).
 
 ---
 
@@ -51,11 +51,11 @@ Start learning Sankode in minutes with our comprehensive guide:
 
 It covers:
 - **Phonetic Typing**: Write Devanagari using standard English keyboard transliteration (`sankode-ime`).
-- **Syntax**: Pure Devanagari numerals (`०`-`९`), zero curly braces (`{ }`), statement Dandas (`।`).
+- **Syntax**: Devanagari numerals (`०`-`९`), zero curly braces (`{ }`), statement Dandas (`।`).
 - **Data Types & Variables**: `पूर्ण६४`, `अंश६४`, `सूत्र`, `द्वैध`, `रिक्त`, immutable `मान` vs mutable `विकार्य`.
 - **Functions & Control Flow**: `क्रिया`, `प्रति`, `यदि` / `अन्यथा`, and `यावत्` loops.
 - **Structures & Methods**: `संरचना`, `विधान`, `स्व`, and `चलऋण स्व`.
-- **Affine Ownership**: Rust-like move semantics, immutable borrowing (`ऋण`), and mutable borrowing (`चलऋण`).
+- **Ownership**: Rust-inspired move semantics, immutable borrowing (`ऋण`), and mutable borrowing (`चलऋण`).
 - **Dual Runtime & Studio**: Compiled `sankode`, dynamic `sanskript` REPL, and web `sankode-studio`.
 
 ---
@@ -64,32 +64,32 @@ It covers:
 
 ### Building from Source
 
-Ensure you have Rust installed (1.80+):
+Ensure you have Rust installed (1.80+). Native compilation (`build` and `run --native`) also needs a C compiler: MSVC, GCC, or Clang. Only MSVC has been tested so far.
 
 ```bash
 # Build the compiler and runtime
 cargo build --release
 
-# Run the Sankode compiled hello world example
+# Run the hello world example (interpreter)
 cargo run -p sankode-cli -- run examples/नमस्ते_जगत्.सङ्
 
-# Run the ReLU Neural Network Language Model (MLP with non-linear activation)
-# Compile to an optimized native binary (10x faster than Python):
+# Run the ReLU neural network language model (inference with supplied weights)
+# Compile to a native binary (see Performance below):
 cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ् -o target/shakuntala_relu.exe
 ./target/shakuntala_relu.exe
 
-# Or execute with AOT native compilation on the fly:
+# Or compile and run in one step:
 cargo run -p sankode-cli -- run --native examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्
 
-# Run the Laya Fast System 1 Decision Engine (sub-ms script routing, typed decisions, calibration)
+# Run the Laya System 1 Decision Engine example (script routing and typed decisions, by keyword matching)
 # Inspired by NandhaKishorM/laya (https://github.com/NandhaKishorM/laya)
 cargo run -p sankode-cli -- run examples/लय_द्रुत_निर्णय.सङ्
 
-# Compile Laya Decision Engine to an optimized native AOT binary:
+# Compile Laya Decision Engine to a native binary:
 cargo run -p sankode-cli -- build examples/लय_द्रुत_निर्णय.सङ् -o target/laya_engine.exe
 ./target/laya_engine.exe
 
-# Run the full-text Abhijnanasakuntalam LLM (file corpus, save/load weights, inference)
+# Run the bigram language model on a short Abhijnanasakuntalam text (file corpus, save/load weights, inference)
 cargo run -p sankode-cli -- run examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
 
 # Run the Python comparative equivalents
@@ -101,7 +101,7 @@ python examples/comparative/shakuntala_llm.py
 cl /utf-8 /O2 examples/comparative/shakuntala_llm.c /Fe:examples/comparative/shakuntala_llm.exe
 ./examples/comparative/shakuntala_llm.exe
 
-# Run the basic Abhijnanasakuntalam LLM example (4 verses)
+# Run the basic Abhijnanasakuntalam language model example (4 verses)
 cargo run -p sankode-cli -- run examples/शाकुन्तल_भाषा_प्रतिरूप.सङ्
 
 # Run a Python-style Sanskript script without main boilerplate
@@ -117,6 +117,34 @@ cargo run -p sankode-studio
 
 ---
 
+## ⏱️ Performance
+
+Median wall clock time in milliseconds for the complete process, including start up:
+
+| Program | Interpreter | Native | Python | C |
+|---|---:|---:|---:|---:|
+| Fibonacci(27), recursive | 1312 | 16 | 54 | 8 |
+| Fibonacci(35), recursive | — | 468 | 1380 | 49 |
+| Bigram model | 408 | 113 | 72 | 32 |
+| Two layer ReLU network (inference) | 537 | 50 | 468 | 12 |
+
+The native backend is 4 to 80 times faster than the interpreter. Compared to Python, it ranges from about 9 times faster (the network) to about 1.6 times slower (the bigram model, which mostly manipulates strings). On the three longer programs it is about 4 to 10 times slower than hand-written C. Fibonacci(35) exceeds the interpreter's limit on the number of statements.
+
+Measured at tag `arxiv-v1` on an Intel Core i9-13900H running Windows 11, with MSVC 19.44 (`/O2`) and Python 3.14. The [technical report](paper/sankode.pdf) gives the details.
+
+---
+
+## 🚧 Limitations
+
+- **The ownership checker is not sound.** It accepts some programs that Rust would reject, such as moving a value inside a loop, moving a value while it is borrowed, or returning a reference to a local variable. It also rejects some valid programs.
+- **Native binaries do not free memory.** There are no garbage-collection pauses, but long-running programs are not practical yet.
+- **The language is incomplete.** There are no logical operators (and, or, not) or modules, and `स्थिर`, `विकल्प`, `गुण`, `प्रत्येक`, `भङ्ग`, and `अनुवृत्त` are reserved but not implemented.
+- **Deep recursion** (a depth of about 1,000) exhausts the interpreter's stack, though it works in native code.
+
+The [technical report](paper/sankode.pdf) discusses these and other limitations.
+
+---
+
 ## 📂 Project Architecture
 
 ```text
@@ -126,20 +154,21 @@ sankode/
 │   ├── sankode-lexer/      # UTF-8 Devanagari tokenizer & Unicode NFKC normalization
 │   ├── sankode-parser/     # Brace-free recursive descent & Pratt parser
 │   ├── sankode-semantics/  # Static type checker & immutability analysis
-│   ├── sankode-borrowck/   # Affine ownership, move semantics & borrow checker
-│   ├── sankode-codegen/    # Ahead-Of-Time (AOT) C99 native machine code generator
+│   ├── sankode-borrowck/   # Simplified ownership (move) & borrow checker
+│   ├── sankode-codegen/    # Native backend: generates C and invokes a C compiler
 │   ├── sankode-eval/       # Execution engine & tree-walk runtime
-│   ├── sankode-cli/        # Sankode CLI (`run`, `check`, `repl`, `studio`)
+│   ├── sankode-cli/        # Sankode CLI (`run`, `build`, `check`, `repl`, `studio`)
 │   ├── sankode-ime/        # Phonetic transliteration engine (Roman to Devanagari)
 │   ├── sanskript/           # Python-inspired dynamic scripting runtime & REPL
-│   └── sankode-studio/     # Embedded web-based visual IDE & dev server
+│   └── sankode-studio/     # Browser-based editor & local server
 ├── docs/
 │   ├── TUTORIAL.md             # Complete language tutorial & feature reference
-│   └── implementation_plan.md  # Detailed language specification & design
+│   └── implementation_plan.md  # Original design plan (includes features not implemented)
+├── paper/                      # Technical report (LaTeX source and PDF)
 └── examples/
-    ├── नमस्ते_जगत्.सङ्     # Hello World in pure Devanagari
-    ├── फिबोनाची.सङ्         # Recursive Fibonacci in pure Devanagari
-    ├── लय_द्रुत_निर्णय.सङ्   # Laya Fast System 1 Decision Engine (Routing, typed decisions, calibration)
+    ├── नमस्ते_जगत्.सङ्     # Hello World
+    ├── फिबोनाची.सङ्         # Recursive Fibonacci
+    ├── लय_द्रुत_निर्णय.सङ्   # Laya System 1 Decision Engine (Routing and typed decisions, by keyword matching)
     ├── comparative/             # Comparative implementations (Sankode vs Python vs C)
     │   ├── README.md            # Paradigm comparison matrix
     │   ├── laya_decision_engine.py # Python Laya System 1 equivalent
@@ -149,10 +178,10 @@ sankode/
     │   ├── shakuntala_relu_llm.py # Python Multi-Layer Perceptron with ReLU
     │   └── shakuntala_relu_llm.c  # C99/C11 Multi-Layer Perceptron with ReLU
     ├── स्वामित्व_प्रदर्शनम्.सङ् # Ownership & borrowing demonstration
-    ├── शाकुन्तल_भाषा_प्रतिरूप.सङ् # Basic Autoregressive LLM (4 verses)
-    ├── शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ् # Full-text LLM: File I/O, Save/Load Weights & Inference
-    ├── शाकुन्तल_ऋजु_प्रतिरूप.सङ् # ReLU Neural Language Model (MLP with non-linear activation)
-    ├── अभिज्ञानशाकुन्तलम्_मूलम्.पाठ # Authentic Sanskrit corpus (Acts 1-7, 3,391 chars)
+    ├── शाकुन्तल_भाषा_प्रतिरूप.सङ् # Basic character-level language model (4 verses)
+    ├── शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ् # Bigram model: File I/O, Save/Load Weights & Inference
+    ├── शाकुन्तल_ऋजु_प्रतिरूप.सङ् # ReLU network language model (inference only)
+    ├── अभिज्ञानशाकुन्तलम्_मूलम्.पाठ # Short Sanskrit text from the play (3,391 chars)
     ├── शाकुन्तल_प्रतिरूप.भार # Serialized Bigram model weights
     ├── शाकुन्तल_ऋजु_प्रतिरूप.भार # Serialized ReLU Neural model weights (W1, b1, W2, b2)
     └── गणना_लिपि.सङ्स्कृ    # Python-style top-level Sanskript script

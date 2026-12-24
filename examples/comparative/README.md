@@ -1,13 +1,15 @@
 # ॥ भाषा-प्रतिरूप-तुलनात्मक-बोधकः ॥
 # Comparative Understanding: Sankode vs. Python vs. C
 
-This directory contains equivalent implementations of the **Abhijnanasakuntalam Autoregressive Language Model (LLM)** across three distinct programming language paradigms:
+This directory contains equivalent implementations of a small **character-level bigram language model** in three programming languages:
 
-1. **Pure Devanagari Sankode**: [`examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्`](../शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्)
+1. **Sankode**: [`examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्`](../शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्)
 2. **Python Reference**: [`examples/comparative/shakuntala_llm.py`](shakuntala_llm.py)
 3. **C Reference (C99/C11)**: [`examples/comparative/shakuntala_llm.c`](shakuntala_llm.c)
 
-All three implementations execute the **identical algorithmic pipeline**, train on the same 3,391-character authentic Sanskrit corpus ([`examples/अभिज्ञानशाकुन्तलम्_मूलम्.पाठ`](../अभिज्ञानशाकुन्तलम्_मूलम्.पाठ)), use the same random seed (`987654321`), and produce **100% bit-exact numerical convergence and token generation**.
+All three implementations follow the same steps, use the same 3,391-character Sanskrit text ([`examples/अभिज्ञानशाकुन्तलम्_मूलम्.पाठ`](../अभिज्ञानशाकुन्तलम्_मूलम्.पाठ)), use the same random seed (`987654321`), report the same loss to four decimal places, and generate identical text. These are small test programs, and are not meant to be useful language models. The loss is computed on the same text the model is built from, so it only checks that the implementations agree.
+
+The [technical report](../../paper/sankode.pdf) gives timings for all three, and the known limitations of Sankode.
 
 ---
 
@@ -15,10 +17,10 @@ All three implementations execute the **identical algorithmic pipeline**, train 
 
 | Dimension | **सङ्कोड (Sankode)** | **Python** | **C (C99/C11)** |
 |---|---|---|---|
-| **Syntax & Literals** | Pure Devanagari script, Devanagari numerals (`०`-`९`), brace-free (`इति`), Danda terminator (`।`) | Indented blocks, colon (`:`), ASCII keywords and numerals | Curly braces (`{ }`), semicolons (`;`), ASCII keywords and numerals |
-| **Memory Management** | **Compile-time Affine Ownership (`स्वामित्वम्`)**: Zero runtime pauses, deterministic cleanup, move semantics | **Runtime Garbage Collection**: Automated reference counting + cyclic GC sweeps | **Manual Memory**: Explicit `malloc()` / `free()`, prone to leaks and memory corruption |
-| **Safety & Invariants** | **Compile-time Borrow Checker**: Either multiple read borrows (`ऋण`) OR one mutable borrow (`चलऋण`) | **Managed Runtime**: Memory safe but vulnerable to runtime type errors and mutable aliasing bugs | **Unchecked Raw Pointers**: Buffer overflow risks, dangling pointers, data races |
-| **UTF-8 Representation** | **First-Class Native (`सूत्र`)**: UTF-8 character length, slicing, and tokenization intrinsics | **Unicode String (`str`)**: High-level character indexing with memory overhead | **Raw Byte Pointers (`char*`)**: Multi-byte Devanagari (3 bytes) requires custom decoding logic |
+| **Syntax & Literals** | Devanagari keywords and numerals (`०`-`९`), brace-free (`इति`), Danda terminator (`।`) | Indented blocks, colon (`:`), ASCII keywords and numerals | Curly braces (`{ }`), semicolons (`;`), ASCII keywords and numerals |
+| **Memory Management** | **Move semantics (`स्वामित्वम्`)**: The interpreter uses reference counting; native binaries have no garbage collection pauses, but never free memory | **Runtime Garbage Collection**: Automated reference counting + cyclic GC sweeps | **Manual Memory**: Explicit `malloc()` / `free()`, prone to leaks and memory corruption |
+| **Safety & Invariants** | **Simplified compile-time borrow check**: Either multiple read borrows (`ऋण`) OR one mutable borrow (`चलऋण`). Not sound, so not a guarantee of memory safety. List bounds and integer overflow are checked at run time | **Managed Runtime**: Memory safe but vulnerable to runtime type errors and mutable aliasing bugs | **Unchecked Raw Pointers**: Buffer overflow risks, dangling pointers, data races |
+| **UTF-8 Representation** | **Unicode string (`सूत्र`)**: Built-in length, slicing, and splitting by code point; in native binaries, reaching the nth character scans from the start | **Unicode String (`str`)**: High-level character indexing with memory overhead | **Raw Byte Pointers (`char*`)**: Multi-byte Devanagari (3 bytes) requires custom decoding logic |
 | **Cross-Entropy Loss** | **`२.७६२३`** | **`2.7623`** | **`2.7623`** |
 | **Perplexity** | **`१५.८३६७`** | **`15.8367`** | **`15.8367`** |
 
@@ -116,12 +118,15 @@ int model_save(const LanguageModel* m, const char* filepath) {
 
 ## 🚀 Execution Instructions
 
-### 1. Sankode (Compiled Binary & Scripting Runtime)
+### 1. Sankode (Interpreter, Native Binary & Sanskript)
 ```bash
-# Run with compiled toolchain
+# Run with the interpreter, after the static checks
 cargo run -p sankode-cli -- run examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
 
-# Run with dynamic Sanskript runner
+# Compile to a native binary and run
+cargo run -p sankode-cli -- run --native examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
+
+# Run with Sanskript (no static checks)
 cargo run -p sanskript -- examples/शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ्
 ```
 
@@ -157,9 +162,9 @@ All three programs produce identical generative inference:
 
 ## 🧠 ReLU Neural Network Language Model (ऋजु-भाषा-प्रतिरूपम्)
 
-In addition to the classical Bigram Markov Transition model, this directory also provides full **Multi-Layer Perceptron (MLP) Neural Network Language Models** featuring non-linear **ReLU activation (`रेलू`)**:
+In addition to the classical Bigram Markov Transition model, this directory also provides a small **Multi-Layer Perceptron (MLP)** language model with **ReLU activation (`रेलू`)**. Only inference is carried out; the weights are read from a file supplied with the source:
 
-1. **Pure Devanagari Sankode**: [`examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्`](../शाकुन्तल_ऋजु_प्रतिरूप.सङ्)
+1. **Sankode**: [`examples/शाकुन्तल_ऋजु_प्रतिरूप.सङ्`](../शाकुन्तल_ऋजु_प्रतिरूप.सङ्)
 2. **Python Reference**: [`examples/comparative/shakuntala_relu_llm.py`](shakuntala_relu_llm.py)
 3. **C Reference (C99/C11)**: [`examples/comparative/shakuntala_relu_llm.c`](shakuntala_relu_llm.c)
 
@@ -196,34 +201,34 @@ cl /utf-8 /O2 examples/comparative/shakuntala_relu_llm.c /Fe:examples/comparativ
 
 ---
 
-## ⚡ Laya: Fast Non-Autoregressive System 1 Decision Engine (लयः - द्रुत-निर्णय-यन्त्रम्)
+## ⚡ Laya: Non-Autoregressive System 1 Decision Engine (लयः - द्रुत-निर्णय-यन्त्रम्)
 
-Inspired by **[NandhaKishorM/laya](https://github.com/NandhaKishorM/laya)**, this section demonstrates a high-performance **System 1 Decision Engine** across Sankode, Python, and C.
+Inspired by **[NandhaKishorM/laya](https://github.com/NandhaKishorM/laya)**, this example illustrates the structure of a **System 1 Decision Engine** in Sankode, Python, and C. It scores options by matching keywords; it does not contain or run a neural model.
 
 ### Philosophy & Architecture
 1. **Dual-Process Theory (Kahneman)**:
-   - **System 1 (प्रणाली १)**: Fast, intuitive, non-autoregressive (< 1 ms in Sankode, ~33 ms in neural checkpoints), zero hallucination, direct output across typed questions.
+   - **System 1 (प्रणाली १)**: Fast and non-autoregressive. Each typed question is answered by scoring a fixed set of options, without generating text.
    - **System 2 (प्रणाली २)**: Deliberate, autoregressive multi-token generation (like Shakuntala LLM).
-2. **Sub-millisecond Script Routing (`Router` / `मार्गक`)**:
+2. **Script Routing (`Router` / `मार्गक`)**:
    - Inspects Unicode script blocks (Devanagari `U+0900..U+097F` vs Latin).
-   - Routes requests instantly to `बहुभाषिक` (multilingual / mmBERT) or `आङ्ग्ल` (English / ModernBERT) with human-readable rationale.
+   - Names the model that would suit the text, `बहुभाषिक` (multilingual / mmBERT) or `आङ्ग्ल` (English / ModernBERT), with the reason. The models themselves are not called.
 3. **Typed Decisions (`त्रिविध-प्रश्नाः`)**:
    - **`विकल्प` (Choice)**: Multi-class categorical decision against semantic rubrics (e.g. support ticket department).
-   - **`क्रमाङ्क` (Score)**: Calibrated ordinal rating on a 0..3 scale (e.g. frustration level: calm=0, concerned=1, annoyed=2, furious=3).
+   - **`क्रमाङ्क` (Score)**: Ordinal rating on a 0..3 scale (e.g. frustration level: calm=0, concerned=1, annoyed=2, furious=3).
    - **`नौल` (Noul)**: Boolean determination (e.g. `अत्यावश्यकम्` [is_urgent], `त्याग_भयः` [churn_risk], `शुल्क_याचना` [refund_requested]).
-4. **Single Forward Pass & Proper Scoring**:
-   - Evaluates all questions in a single forward pass without step-by-step token decoding.
-   - Softmax with temperature scaling: $P(i) = rac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}$.
-   - Proper scoring metric (Brier Score: $(1 - P_{\text{max}})^2$).
+4. **Scoring**:
+   - Adds up the keyword matches for each option.
+   - Softmax with temperature scaling: $P(i) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}$.
+   - Brier-style score, $(1 - P_{\text{max}})^2$. As this does not use the correct answers, it does not measure calibration.
 
 ### Implementations
-1. **Pure Devanagari Sankode**: [`examples/लय_द्रुत_निर्णय.सङ्`](../लय_द्रुत_निर्णय.सङ्)
+1. **Sankode**: [`examples/लय_द्रुत_निर्णय.सङ्`](../लय_द्रुत_निर्णय.सङ्)
 2. **Python Reference**: [`examples/comparative/laya_decision_engine.py`](laya_decision_engine.py)
 3. **C Reference (C99/C11)**: [`examples/comparative/laya_decision_engine.c`](laya_decision_engine.c)
 
 ### 📊 Verification & Prediction Parity
 
-All 3 implementations produce identical decision outputs and calibrated confidence across production triage tickets:
+All 3 implementations give the same decisions and confidence values on three sample tickets:
 
 | Ticket State | Router Decision | Department (`choice`) | Frustration (`score`) | Urgent (`noul`) | Churn Risk (`noul`) | Refund (`noul`) |
 |---|---|---|---|---|---|---|
@@ -236,7 +241,7 @@ All 3 implementations produce identical decision outputs and calibrated confiden
 # 1. Sankode Interpreter
 cargo run -p sankode-cli -- run examples/लय_द्रुत_निर्णय.सङ्
 
-# 2. Sankode Native AOT Compilation
+# 2. Sankode Native Binary
 cargo run -p sankode-cli -- build examples/लय_द्रुत_निर्णय.सङ् -o target/laya_system1.exe
 ./target/laya_system1.exe
 
