@@ -112,7 +112,7 @@ cargo run -p sanskript
 
 # Launch the Sankode Studio IDE (वेधशाला) in your browser
 cargo run -p sankode-studio
-# OR via CLI: cargo run -p sankode-cli -- studio
+# OR via CLI, from any folder: sankode studio
 ```
 
 ---
@@ -136,10 +136,11 @@ Measured at tag `arxiv-v1` on an Intel Core i9-13900H running Windows 11, with M
 
 ## 🚧 Limitations
 
-- **The ownership checker is not sound.** It accepts some programs that Rust would reject, such as moving a value inside a loop, moving a value while it is borrowed, or returning a reference to a local variable. It also rejects some valid programs.
+- **The ownership checker is not sound.** It accepts some programs that Rust would reject, such as moving a value inside a loop, moving a value while it is borrowed, returning a reference to a local variable, or changing an immutable list through a borrow that was given a plain list type. It also rejects some valid programs.
 - **Native binaries do not free memory.** There are no garbage-collection pauses, but long-running programs are not practical yet.
 - **The language is incomplete.** There are no logical operators (and, or, not) or modules, and `स्थिर`, `विकल्प`, `गुण`, `प्रत्येक`, `भङ्ग`, and `अनुवृत्त` are reserved but not implemented.
-- **Deep recursion** (a depth of about 1,000) exhausts the interpreter's stack, though it works in native code.
+- **Calls can nest at most 10,000 deep.** Going deeper stops the program with an error, in the interpreter and in native code.
+- **The smaller integer types have no arithmetic.** Types such as `पूर्ण३२` and `अपू८` accept literals that fit, and can be stored, passed, and compared, but not added or converted.
 
 The [technical report](paper/sankode.pdf) discusses these and other limitations.
 

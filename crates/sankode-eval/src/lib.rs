@@ -1,6 +1,6 @@
 use sankode_core::{
     format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, Expr, ExprKind, FunctionDecl, Program,
-    Statement, StructDecl, TopLevelItem, UnaryOp,
+    Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ pub enum RuntimeError {
     MainNotFound,
     #[error("क्रिया-सीमा अतिक्रान्ता (Execution step limit exceeded): {0} steps (possible infinite loop)")]
     StepLimitExceeded(usize),
-    #[error("आह्वान-सीमा अतिक्रान्ता (Call stack depth limit exceeded): {0} frames (infinite recursion)")]
+    #[error("आह्वान-सीमा अतिक्रान्ता (Call stack depth limit exceeded): {0} frames (possible infinite recursion)")]
     StackOverflow(usize),
     #[error("अतिप्रवाहः (Integer overflow): {0}")]
     IntegerOverflow(String),
@@ -142,6 +142,15 @@ pub enum Flow {
     Return(Value),
 }
 
+/// How deeply calls may nest. Native programs use the same limit.
+pub const MAX_CALL_DEPTH: usize = 10_000;
+
+/// Each call makes sure this much stack is left, and otherwise continues on a
+/// new piece of stack of the size below. One call, with the expressions and
+/// blocks nested inside it, must fit in the first amount, also in debug builds.
+const STACK_NEEDED_PER_CALL: usize = 1024 * 1024;
+const STACK_GROWTH: usize = 8 * 1024 * 1024;
+
 pub struct Interpreter {
     pub functions: HashMap<String, FunctionDecl>,
     pub methods: HashMap<(String, String), FunctionDecl>,
@@ -167,7 +176,7 @@ impl Interpreter {
             step_count: 0,
             max_steps: Some(10_000_000),
             call_depth: 0,
-            max_call_depth: 500,
+            max_call_depth: MAX_CALL_DEPTH,
         }
     }
 
@@ -241,26 +250,20 @@ impl Interpreter {
         }
 
         for (param, arg) in func.params.iter().zip(args.into_iter()) {
-            let is_mut = param.name == "स्व";
+            let is_mut = param.name == "स्व" || matches!(param.type_ann, TypeAnnotation::MutReference(_));
             env.borrow_mut().define(param.name.clone(), arg, is_mut);
         }
 
-        for stmt in &func.body {
-            match self.execute_statement(stmt, env.clone()) {
-                Ok(Flow::Return(val)) => {
-                    self.call_depth -= 1;
+        let result = stacker::maybe_grow(STACK_NEEDED_PER_CALL, STACK_GROWTH, || {
+            for stmt in &func.body {
+                if let Flow::Return(val) = self.execute_statement(stmt, env.clone())? {
                     return Ok(val);
                 }
-                Ok(Flow::None) => {}
-                Err(e) => {
-                    self.call_depth -= 1;
-                    return Err(e);
-                }
             }
-        }
-
+            Ok(Value::Unit)
+        });
         self.call_depth -= 1;
-        Ok(Value::Unit)
+        result
     }
 
     fn execute_statement(

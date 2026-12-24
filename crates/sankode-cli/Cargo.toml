@@ -18,6 +18,7 @@ sankode-semantics = { path = "../sankode-semantics" }
 sankode-borrowck = { path = "../sankode-borrowck" }
 sankode-eval = { path = "../sankode-eval" }
 sankode-codegen = { path = "../sankode-codegen" }
+sankode-studio = { path = "../sankode-studio" }
 clap = { workspace = true }
 colored = { workspace = true }
 rustyline = { workspace = true }

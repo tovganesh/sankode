@@ -53,6 +53,22 @@ impl Type {
         }
     }
 
+    /// The smallest and largest value of an integer type, or `None` for other
+    /// types. Integers are stored in 64 signed bits, which also caps अपू६४.
+    pub fn integer_range(&self) -> Option<(i128, i128)> {
+        match self {
+            Type::Purna8 => Some((i8::MIN.into(), i8::MAX.into())),
+            Type::Purna16 => Some((i16::MIN.into(), i16::MAX.into())),
+            Type::Purna32 => Some((i32::MIN.into(), i32::MAX.into())),
+            Type::Purna64 => Some((i64::MIN.into(), i64::MAX.into())),
+            Type::Apu8 => Some((0, u8::MAX.into())),
+            Type::Apu16 => Some((0, u16::MAX.into())),
+            Type::Apu32 => Some((0, u32::MAX.into())),
+            Type::Apu64 => Some((0, i64::MAX.into())),
+            _ => None,
+        }
+    }
+
     pub fn from_annotation(ann: &TypeAnnotation) -> Self {
         match ann {
             TypeAnnotation::Simple(name) => match name.as_str() {
