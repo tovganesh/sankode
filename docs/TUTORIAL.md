@@ -275,7 +275,7 @@ A borrow bound to a variable lasts until the end of the function, and not until 
 The Sankode repository provides three execution modes:
 
 ### 10.1 The Native Compiler Toolchain (`sankode`)
-Checks types and ownership, and then either runs the program with an interpreter (`run`) or compiles it to a native binary by generating C (`build`, `run --native`). Native compilation needs a C compiler: MSVC, GCC, or Clang. Only MSVC has been tested so far.
+Checks types and ownership, and then either runs the program with an interpreter (`run`) or compiles it to a native binary by generating C (`build`, `run --native`). Native compilation needs a C compiler: MSVC (Windows), GCC, or Clang. All three are tested automatically, GCC and Clang on Linux.
 ```bash
 # Verify static types and borrowing rules without running
 cargo run -p sankode-cli -- check examples/नमस्ते_जगत्.सङ्
