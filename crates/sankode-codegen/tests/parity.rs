@@ -13,6 +13,7 @@ use sankode_semantics::TypeChecker;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const ERROR_PREFIX: &str = "निष्पादने दोषः (Runtime error): ";
 
@@ -79,7 +80,11 @@ fn assert_prints(source: &str, expected: &[&str]) {
 
 /// Runs the statements in `मुख्य`; both runs must stop with an error containing `expected`.
 fn assert_fails(statements: &str, expected: &str) {
-    if let Some((interpreted, native)) = run_both(&main_fn(statements)) {
+    assert_program_fails(&main_fn(statements), expected);
+}
+
+fn assert_program_fails(source: &str, expected: &str) {
+    if let Some((interpreted, native)) = run_both(source) {
         let error = interpreted.error.clone().expect("interpreter should fail");
         assert!(error.contains(expected), "{}", error);
         assert_eq!(native, interpreted, "native (left) differs from interpreter (right)");
@@ -504,4 +509,146 @@ fn a_very_deeply_nested_value_can_be_freed() {
          यावत् इ < ३०००\nमान त: सूची = स।\nस = [त]।\nइ = इ + १।\nइति\nमुद्रय(सूची_दैर्घ्यम्(स))।\nइति\n",
         &["१"],
     );
+}
+
+/// A value from an untyped list may arrive where another type is declared, so
+/// native code may use plain numbers only where nothing else can arrive.
+#[test]
+fn a_value_that_differs_from_its_declared_type_keeps_its_own_type() {
+    assert_prints(
+        "संरचना पेटी\nन: पूर्ण६४।\nत: अंश६४।\nइति\n\
+         विधान पेटी\nक्रिया मूल्यम्(स्व, क: पूर्ण६४) -> पूर्ण६४\nप्रति क।\nइति\nइति\n\
+         क्रिया तत्(क: पूर्ण६४) -> पूर्ण६४\nप्रति क।\nइति\n\
+         क्रिया पुनः(क: पूर्ण६४, न: पूर्ण६४) -> पूर्ण६४\nयदि न > ०\nप्रति पुनः(क, न - १)।\nइति\nप्रति क।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान स: सूची = [\"क\" + १]।\nमुद्रय(तत्(४), तत्(स[०]))।\nमुद्रय(पुनः(५, २), पुनः(स[०], २))।\n\
+         मान विकार्य अ: पूर्ण६४ = ६।\nमुद्रय(अ)।\nअ = स[०]।\nमुद्रय(अ)।\n\
+         मान विकार्य प = पेटी(न: ७, त: १.५)।\nप.न = स[०]।\nमुद्रय(प.न, प.त, प.मूल्यम्(८), प.मूल्यम्(स[०]))।\nइति\n",
+        &["४क१", "५क१", "६", "क१", "क११.५०००८क१"],
+    );
+}
+
+#[test]
+fn a_number_of_the_wrong_kind_is_still_an_error() {
+    let program = |body: &str| {
+        format!(
+            "क्रिया तत्(क: अंश६४) -> अंश६४\nप्रति क - १.०।\nइति\n\
+             क्रिया मुख्य() -> रिक्त\nमान स: सूची = [२]।\nमान श: सूची = [\"क\"]।\nमान द: अंश६४ = १.५।\nमुद्रय(तत्(द))।\n{}\nइति\n",
+            body
+        )
+    };
+    let wrong = "अमान्या क्रिया (Type mismatch / Invalid operation): अमान्या क्रिया";
+    for body in ["मुद्रय(तत्(स[०]))।", "मुद्रय(द * स[०])।", "मुद्रय(श[०] / द)।", "मुद्रय(१ - श[०])।", "मुद्रय(द < स[०])।"] {
+        assert_program_fails(&program(body), wrong);
+    }
+}
+
+#[test]
+fn variables_with_one_name_and_several_types_stay_apart() {
+    assert_prints(
+        "मान विकार्य गण = ०।\nयावत् गण < १\nगण = गण + १।\nइति\n\
+         संरचना अ\nन: पूर्ण६४।\nइति\nसंरचना आ\nन: सूत्र।\nइति\n\
+         विधान अ\nक्रिया दद(स्व) -> पूर्ण६४\nप्रति स्व.न + १।\nइति\nइति\n\
+         विधान आ\nक्रिया दद(स्व) -> सूत्र\nप्रति स्व.न + १।\nइति\nइति\n\
+         क्रिया वर्ध() -> पूर्ण६४\nगण = गण + १।\nप्रति गण।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान क = १।\nयदि क == १\nमान क = \"क\" + क।\nमुद्रय(क)।\nइति\nमान ख = क + १।\nमान क = २.५।\nमुद्रय(क, ख)।\n\
+         मुद्रय(अ(न: ३).दद(), आ(न: \"न\").दद(), अ(न: ३).न, आ(न: \"न\").न)।\n\
+         मुद्रय(गण + वर्ध(), वर्ध() - गण, गण)।\nइति\n",
+        &["क१", "२.५०००२", "४न१३न", "३०३"],
+    );
+}
+
+#[test]
+fn text_can_be_read_in_any_order() {
+    let places: [usize; 12] = [127, 0, 64, 65, 63, 30, 126, 40, 41, 42, 39, 127];
+    let text: Vec<char> = "aक😀é".repeat(32).chars().collect();
+    let longer: Vec<char> = text.iter().copied().chain("अन्त".chars()).collect();
+    let read: String = places.iter().flat_map(|&i| [text[i], longer[i + 1]]).collect();
+    let digits = |n: usize| -> String {
+        n.to_string().bytes().map(|d| char::from_u32('०' as u32 + (d - b'0') as u32).unwrap()).collect()
+    };
+    let list: Vec<String> = places.iter().map(|&i| digits(i)).collect();
+    let build = "मान विकार्य क = \"aक😀é\"।\nमान विकार्य इ = ०।\nयावत् इ < ५\nक = क + क।\nइ = इ + १।\nइति\n";
+    assert_prints(
+        &main_fn(&format!(
+            "{}मान ख = क + \"अन्त\"।\nमान विकार्य फ = \"\"।\nमान स्थानानि = [{}]।\nइ = ०।\n\
+             यावत् इ < सूची_दैर्घ्यम्(स्थानानि)\nफ = फ + क[स्थानानि[इ]] + सूत्र_वर्ण(ख, स्थानानि[इ] + १)।\nइ = इ + १।\nइति\n\
+             मुद्रय(फ)।\nमुद्रय(सूत्र_दैर्घ्यम्(क), \" \", सूत्र_दैर्घ्यम्(ख), \" \", सूत्र_अंश(ख, १२६, १३०), \" \", सूत्र_दैर्घ्यम्(क))।",
+            build,
+            list.join(", ")
+        )),
+        &[&read, "१२८ १३२ 😀éअन १२८"],
+    );
+    assert_fails(&format!("{}मुद्रय(क[१२७])।\nमुद्रय(क[१२८])।", build), "सूचकः 128");
+}
+
+/// Builds `source` as users do, without the memory checks. Returns what it
+/// prints and how long it runs.
+fn run_native(source: &str) -> Option<(String, Duration)> {
+    let tokens = Lexer::new(source).tokenize().expect("lexer");
+    let program = Parser::new(tokens).parse_program().expect("parser");
+    TypeChecker::new().check_program(&program).expect("type checker");
+    let exe = temp_path(if cfg!(windows) { ".exe" } else { "" });
+    match compile_to_binary(&generate_c_source(&program).expect("C code"), &exe, None) {
+        Ok(()) => {}
+        Err(CodegenError::NoCompiler) => return None,
+        Err(e) => panic!("native build failed: {}", e),
+    }
+    let start = Instant::now();
+    let output = Command::new(&exe).output().expect("run native binary");
+    let time = start.elapsed();
+    let _ = std::fs::remove_file(&exe);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Some((String::from_utf8(output.stdout).unwrap(), time))
+}
+
+/// A new text may be put where a freed one was. These have the same size, but
+/// not the same length, and differ at character 40.
+#[test]
+fn a_new_text_in_the_place_of_a_freed_one_is_read_afresh() {
+    let printed = run_native(&main_fn(&format!(
+        "मान विकार्य इ = ०।\nमान विकार्य दोषाः = ०।\n\
+         यावत् इ < ५०००\n\
+         मान विकार्य आदिः = \"{}\"।\nमान विकार्य वर्णः = \"a\"।\nमान विकार्य दैर्घ्यम् = ७०।\n\
+         यदि इ % २ == ०\nआदिः = \"{}\"।\nवर्णः = \"क\"।\nदैर्घ्यम् = ५०।\nइति\n\
+         मान पाठ = आदिः + \"\"।\n\
+         यदि सूत्र_दैर्घ्यम्(पाठ) != दैर्घ्यम्\nदोषाः = दोषाः + १।\nइति\n\
+         यदि पाठ[४०] != वर्णः\nदोषाः = दोषाः + १।\nइति\n\
+         इ = इ + १।\nइति\nमुद्रय(दोषाः)।",
+        "a".repeat(60) + &"क".repeat(10),
+        "a".repeat(30) + &"क".repeat(20),
+    )));
+    if let Some((printed, _)) = printed {
+        assert_eq!(printed.trim_end(), "०");
+    }
+}
+
+/// Starting again at every character would take these 34 billion steps.
+#[test]
+fn reading_a_long_text_in_order_does_not_start_again_at_every_character() {
+    let printed = run_native(
+        "क्रिया मुख्य() -> रिक्त\nमान विकार्य क = \"कa\"।\nमान विकार्य इ = ०।\nयावत् इ < १७\nक = क + क।\nइ = इ + १।\nइति\n\
+         इ = ०।\nमान विकार्य गण = ०।\n\
+         यावत् इ < सूत्र_दैर्घ्यम्(क)\nयदि क[इ] == सूत्र_वर्ण(\"a\", ०)\nगण = गण + १।\nइति\nइ = इ + १।\nइति\nमुद्रय(गण)।\nइति\n",
+    );
+    if let Some((printed, time)) = printed {
+        assert_eq!(printed.trim_end(), "१३१०७२");
+        assert!(time.as_secs() < 10, "took {:?}", time);
+    }
+}
+
+#[test]
+fn numbers_that_can_be_nothing_else_are_plain_c_numbers() {
+    let source = "संरचना गणक\nन: पूर्ण६४।\nइति\n\
+         क्रिया फ(न: पूर्ण६४) -> पूर्ण६४\nयदि न <= १\nप्रति न।\nइति\nप्रति फ(न - १) + फ(न - २)।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमान विकार्य ग = गणक(न: फ(१०))।\nग.न = ग.न + १।\nमान विकार्य य = ०.५।\n\
+         यावत् य < २.०\nय = य * २.०।\nइति\nमुद्रय(ग.न, य)।\nइति\n";
+    let program = Parser::new(Lexer::new(source).tokenize().unwrap()).parse_program().unwrap();
+    let c_code = generate_c_source(&program).unwrap();
+    let generated = &c_code[c_code.find("/* === Function Implementations === */").unwrap()..];
+    for boxed in ["snk_add(", "snk_sub(", "snk_mul(", "snk_lt(", "snk_le(", "snk_to_bool("] {
+        assert!(!generated.contains(boxed), "{} in\n{}", boxed, generated);
+    }
+    assert_prints(source, &["५६२.००००"]);
 }

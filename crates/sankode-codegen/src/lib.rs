@@ -1,3 +1,6 @@
+mod kinds;
+
+use kinds::{binary_kind, builtin_kind, unary_kind, Kind, Kinds, TOP_LEVEL};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -34,6 +37,70 @@ pub fn mangle_ident(s: &str) -> String {
 struct Generated {
     code: String,
     held: Held,
+    /// `Any` is a C `SnkValue`. The others are plain C values.
+    kind: Kind,
+}
+
+/// A C expression that is ready to be used as an operand.
+struct Operand {
+    code: String,
+    kind: Kind,
+}
+
+impl Operand {
+    fn is_known(&self) -> bool {
+        self.kind != Kind::Any
+    }
+
+    /// The value as a C `SnkValue`.
+    fn boxed(self) -> String {
+        match self.kind {
+            Kind::Int => format!("snk_val_int({})", self.code),
+            Kind::Float => format!("snk_val_float({})", self.code),
+            Kind::Bool => format!("snk_val_bool({})", self.code),
+            Kind::Any | Kind::Never => self.code,
+        }
+    }
+
+    /// The value as the C type of `kind`, which it is known to have.
+    fn as_kind(self, kind: Kind) -> String {
+        if self.kind == kind {
+            self.code
+        } else {
+            unboxed(&self.boxed(), kind)
+        }
+    }
+
+    /// A known number as a C `double`.
+    fn as_double(self) -> String {
+        match self.kind {
+            Kind::Int => format!("(double)({})", self.code),
+            _ => self.code,
+        }
+    }
+}
+
+fn boxed(operands: Vec<Operand>) -> Vec<String> {
+    operands.into_iter().map(Operand::boxed).collect()
+}
+
+/// The plain value inside a C `SnkValue`.
+fn unboxed(code: &str, kind: Kind) -> String {
+    match kind {
+        Kind::Int => format!("{}.as.i", code),
+        Kind::Float => format!("{}.as.f", code),
+        Kind::Bool => format!("{}.as.b", code),
+        Kind::Any | Kind::Never => code.to_string(),
+    }
+}
+
+fn c_type(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Int => "int64_t",
+        Kind::Float => "double",
+        Kind::Bool => "bool",
+        Kind::Any | Kind::Never => "SnkValue",
+    }
 }
 
 /// Lists, structures and texts are counted: every place that holds one counts
@@ -70,6 +137,9 @@ struct Scope {
 
 pub struct CodeGenerator {
     current_struct: Option<String>,
+    kinds: Kinds,
+    /// The function being generated, as `kinds` knows it.
+    body: usize,
     struct_defs: HashMap<String, StructDecl>,
     /// C names of top-level variables, which every function can see.
     globals: HashMap<String, String>,
@@ -185,9 +255,11 @@ fn contains_call(expr: &Expr) -> bool {
 }
 
 impl CodeGenerator {
-    pub fn new() -> Self {
+    pub fn new(program: &Program) -> Self {
         CodeGenerator {
             current_struct: None,
+            kinds: Kinds::of(program),
+            body: TOP_LEVEL,
             struct_defs: HashMap::new(),
             globals: HashMap::new(),
             scopes: Vec::new(),
@@ -305,23 +377,29 @@ impl CodeGenerator {
         out.push_str("/* === Function Declarations === */\n");
         for func in &functions {
             let fn_name = function_name(&func.name);
-            let params: Vec<String> = func.params.iter().map(|p| format!("SnkValue {}", mangle_ident(&p.name))).collect();
-            out.push_str(&format!("SnkValue {}({});\n", fn_name, params.join(", ")));
+            let body = self.kinds.function(&func.name).expect("every function is known");
+            let kinds = self.kinds.params(body);
+            let params: Vec<String> =
+                func.params.iter().zip(kinds).map(|(p, kind)| format!("{} {}", c_type(kind), mangle_ident(&p.name))).collect();
+            out.push_str(&format!("static {} {}({});\n", c_type(self.kinds.result(body)), fn_name, params.join(", ")));
         }
 
         for (st_name, methods) in &impl_methods {
             let struct_m = mangle_ident(st_name);
             for m in methods {
                 let method_m = format!("{}_{}", struct_m, mangle_ident(&m.name));
+                let body = self.kinds.method(st_name, &m.name).expect("every method is known");
+                let mut kinds = self.kinds.params(body).into_iter();
                 let mut params = Vec::new();
                 for p in &m.params {
                     if p.name == "स्व" {
                         params.push(format!("{}* _self", struct_m));
                     } else {
-                        params.push(format!("SnkValue {}", mangle_ident(&p.name)));
+                        let kind = kinds.next().unwrap_or(Kind::Any);
+                        params.push(format!("{} {}", c_type(kind), mangle_ident(&p.name)));
                     }
                 }
-                out.push_str(&format!("SnkValue {}({});\n", method_m, params.join(", ")));
+                out.push_str(&format!("static {} {}({});\n", c_type(self.kinds.result(body)), method_m, params.join(", ")));
             }
         }
         out.push_str("\n");
@@ -393,12 +471,23 @@ impl CodeGenerator {
         for ((mname, param_count), st_list) in &method_to_structs {
             let mm = mangle_ident(mname);
             let decls: String = (0..*param_count).map(|i| format!(", SnkValue a{}", i)).collect();
-            let args: String = (0..*param_count).map(|i| format!(", a{}", i)).collect();
             out.push_str(&format!("static inline SnkValue snk_call{}_{}(SnkValue target{}) {{\n", param_count, mm, decls));
             out.push_str("    switch (target.type_tag) {\n");
             for st_name in st_list {
                 let sm = mangle_ident(st_name);
-                out.push_str(&format!("        case TAG_{}: return {}_{}(({}*)target.as.ptr{});\n", sm, sm, mm, sm, args));
+                let body = self.kinds.method(st_name, mname).expect("every method is known");
+                let args: String = self
+                    .kinds
+                    .params(body)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, kind)| format!(", {}", unboxed(&format!("a{}", i), kind)))
+                    .collect();
+                let call = Operand {
+                    code: format!("{}_{}(({}*)target.as.ptr{})", sm, mm, sm, args),
+                    kind: self.kinds.result(body),
+                };
+                out.push_str(&format!("        case TAG_{}: return {};\n", sm, call.boxed()));
             }
             out.push_str("    }\n");
             out.push_str(&format!(
@@ -443,7 +532,8 @@ impl CodeGenerator {
 
         // If top-level statements exist or no main function:
         if !top_stmts.is_empty() || !has_main {
-            out.push_str("SnkValue snk_toplevel_run() {\n");
+            out.push_str("static SnkValue snk_toplevel_run() {\n");
+            self.body = TOP_LEVEL;
             for st in &top_stmts {
                 out.push_str(&self.gen_stmt(st, 1)?);
             }
@@ -499,20 +589,32 @@ int main(int argc, char** argv) {{
             function_name(&func.name)
         };
 
+        self.body = match parent_struct {
+            Some(st) => self.kinds.method(st, &func.name),
+            None => self.kinds.function(&func.name),
+        }
+        .expect("every function is known");
+        let result_kind = self.kinds.result(self.body);
+
         let mut params = Vec::new();
         for p in &func.params {
             if p.name == "स्व" {
                 let st_name = parent_struct.unwrap_or("void");
                 params.push(format!("{}* _self", mangle_ident(st_name)));
             } else {
-                params.push(format!("SnkValue {}", self.declare_local(&p.name)));
+                let kind = self.kinds.variable(self.body, &p.name);
+                params.push(format!("{} {}", c_type(kind), self.declare_local(&p.name)));
             }
         }
 
         // The caller keeps the arguments. A parameter that gets a new value
         // needs a count of its own, to give up when that happens.
-        let mut s = format!("SnkValue {}({}) {{\n    snk_enter();\n", fn_name, params.join(", "));
-        for p in func.params.iter().filter(|p| p.name != "स्व" && is_assigned(&p.name, &func.body)) {
+        let mut s = format!("static {} {}({}) {{\n    snk_enter();\n", c_type(result_kind), fn_name, params.join(", "));
+        let reassigned = |p: &&Param| p.name != "स्व" && is_assigned(&p.name, &func.body);
+        for p in func.params.iter().filter(reassigned) {
+            if self.kinds.variable(self.body, &p.name) != Kind::Any {
+                continue;
+            }
             let c_name = self.variable_name(&p.name);
             s.push_str(&format!("    snk_keep({});\n", c_name));
             self.scopes[0].held.push(c_name);
@@ -522,7 +624,8 @@ int main(int argc, char** argv) {{
         }
         if !matches!(func.body.last(), Some(Statement::Return { .. })) {
             s.push_str(&drops(&self.scopes[0].held, "    "));
-            s.push_str("    return snk_leave(snk_val_unit());\n");
+            let nothing = Operand { code: "snk_val_unit()".to_string(), kind: Kind::Any };
+            s.push_str(&format!("    snk_leave();\n    return {};\n", nothing.as_kind(result_kind)));
         }
         s.push_str("}\n");
 
@@ -553,34 +656,46 @@ int main(int argc, char** argv) {{
         let line = match stmt {
             Statement::VarDecl { name, init, .. } => {
                 // The initialiser still sees any earlier variable of this name.
-                let init_c = self.gen_use(init, Use::Take, &mut pre)?;
+                let value = self.gen_use(init, Use::Take, &mut pre)?;
                 if self.scopes.is_empty() {
-                    replace_variable(&self.variable_name(name), &init_c, &pad)
+                    replace_variable(&self.variable_name(name), &value.boxed(), &pad)
                 } else {
                     let c_name = self.declare_local(name);
-                    self.scopes.last_mut().expect("checked above").held.push(c_name.clone());
-                    format!("{}SnkValue {} = {};\n", pad, c_name, init_c)
+                    let kind = self.kinds.variable(self.body, name);
+                    if kind == Kind::Any {
+                        self.scopes.last_mut().expect("checked above").held.push(c_name.clone());
+                    }
+                    format!("{}{} {} = {};\n", pad, c_type(kind), c_name, value.as_kind(kind))
                 }
             }
             Statement::Assignment { target, value, .. } => {
-                let value_c = self.gen_use(value, Use::Take, &mut pre)?;
-                replace_variable(&self.variable_name(target), &value_c, &pad)
+                let value = self.gen_use(value, Use::Take, &mut pre)?;
+                let c_name = self.variable_name(target);
+                match self.kinds.variable(self.body, target) {
+                    Kind::Any => replace_variable(&c_name, &value.boxed(), &pad),
+                    kind => format!("{}{} = {};\n", pad, c_name, value.as_kind(kind)),
+                }
             }
             Statement::FieldAssignment { target, field, value, span } => {
                 let field_m = mangle_ident(field);
                 if target == "स्व" {
-                    let value_c = self.gen_use(value, Use::Take, &mut pre)?;
-                    format!("{}snk_replace(&_self->{}, {});\n", pad, field_m, value_c)
+                    let value_c = self.gen_use(value, Use::Take, &mut pre)?.boxed();
+                    if self.kinds.field(field) == Kind::Any {
+                        format!("{}snk_replace(&_self->{}, {});\n", pad, field_m, value_c)
+                    } else {
+                        format!("{}_self->{} = {};\n", pad, field_m, value_c)
+                    }
                 } else {
                     let target = Expr { kind: ExprKind::Identifier(target.clone()), span: *span };
-                    let parts = self.gen_operands(&[(&target, Use::Look), (value, Use::Take)], &mut pre)?;
+                    let parts = boxed(self.gen_operands(&[(&target, Use::Look), (value, Use::Take)], &mut pre)?);
                     format!("{}snk_set_field_{}({});\n", pad, field_m, parts.join(", "))
                 }
             }
             Statement::IndexAssignment { target, index, value, .. } => {
                 let operands = [(&**target, Use::Look), (&**index, Use::Look), (value, Use::Take)];
                 let parts = self.gen_operands(&operands, &mut pre)?;
-                format!("{}snk_list_set({});\n", pad, parts.join(", "))
+                let function = if parts[1].kind == Kind::Int { "snk_list_set_at" } else { "snk_list_set" };
+                format!("{}{}({});\n", pad, function, with_plain_index(parts).join(", "))
             }
             Statement::If { condition, then_branch, else_branch, .. } => {
                 let condition_c = self.gen_condition(condition, &pad, &mut pre)?;
@@ -609,27 +724,24 @@ int main(int argc, char** argv) {{
                 s
             }
             Statement::Return { value, .. } => {
+                let kind = self.kinds.result(self.body);
                 let value_c = match value {
-                    Some(value) => self.gen_use(value, Use::Take, &mut pre)?,
+                    Some(value) => self.gen_use(value, Use::Take, &mut pre)?.as_kind(kind),
                     None => "snk_val_unit()".to_string(),
                 };
                 let mut held = std::mem::take(&mut self.temporaries);
                 held.extend(self.scopes.iter().rev().flat_map(|scope| scope.held.iter().cloned()));
-                if held.is_empty() {
-                    format!("{}return snk_leave({});\n", pad, value_c)
-                } else {
-                    let result = self.fresh_name("r");
-                    format!(
-                        "{}SnkValue {} = {};\n{}{}return snk_leave({});\n",
-                        pad, result, value_c, drops(&held, &pad), pad, result
-                    )
-                }
+                let result = self.fresh_name("r");
+                format!(
+                    "{}{} {} = {};\n{}{}snk_leave();\n{}return {};\n",
+                    pad, c_type(kind), result, value_c, drops(&held, &pad), pad, pad, result
+                )
             }
             Statement::Expr(expr) => {
                 let value = self.gen_expr(expr, &mut pre)?;
                 match value.held {
                     Held::Here => format!("{}snk_drop({});\n", pad, value.code),
-                    _ => format!("{}{};\n", pad, value.code),
+                    _ => format!("{}(void){};\n", pad, value.code),
                 }
             }
         };
@@ -639,13 +751,17 @@ int main(int argc, char** argv) {{
 
     /// Generates a C condition, with its temporaries already dropped.
     fn gen_condition(&mut self, condition: &Expr, pad: &str, pre: &mut String) -> Result<String, CodegenError> {
-        let value_c = self.gen_use(condition, Use::Look, pre)?;
+        let value = self.gen_use(condition, Use::Look, pre)?;
+        let value_c = match value.kind {
+            Kind::Bool => value.code,
+            _ => format!("snk_to_bool({})", value.boxed()),
+        };
         let temporaries = std::mem::take(&mut self.temporaries);
         if temporaries.is_empty() {
-            return Ok(format!("snk_to_bool({})", value_c));
+            return Ok(value_c);
         }
         let result = self.fresh_name("c");
-        pre.push_str(&format!("{}bool {} = snk_to_bool({});\n", pad, result, value_c));
+        pre.push_str(&format!("{}bool {} = {};\n", pad, result, value_c));
         pre.push_str(&drops(&temporaries, pad));
         Ok(result)
     }
@@ -659,9 +775,9 @@ int main(int argc, char** argv) {{
     }
 
     /// Generates one expression, with its value made ready for `usage`.
-    fn gen_use(&mut self, expr: &Expr, usage: Use, pre: &mut String) -> Result<String, CodegenError> {
+    fn gen_use(&mut self, expr: &Expr, usage: Use, pre: &mut String) -> Result<Operand, CodegenError> {
         let value = self.gen_expr(expr, pre)?;
-        Ok(match (usage, value.held) {
+        let code = match (usage, value.held) {
             (_, Held::Uncounted) | (Use::Take, Held::Here) => value.code,
             (Use::Take, _) => format!("snk_keep({})", value.code),
             (_, Held::ByLocal) | (Use::Look, Held::Elsewhere) => value.code,
@@ -670,14 +786,15 @@ int main(int argc, char** argv) {{
                 format!("({} = snk_keep({}))", self.declare_temporary("snk_val_unit()", pre), value.code)
             }
             (_, Held::Here) => format!("({} = {})", self.declare_temporary("snk_val_unit()", pre), value.code),
-        })
+        };
+        Ok(Operand { code, kind: value.kind })
     }
 
     /// Generates sibling operands that Sankode evaluates left to right.
     ///
     /// C leaves the order of function arguments to the compiler, so when a call
     /// is involved each operand is first stored in a temporary, in order.
-    fn gen_operands(&mut self, operands: &[(&Expr, Use)], pre: &mut String) -> Result<Vec<String>, CodegenError> {
+    fn gen_operands(&mut self, operands: &[(&Expr, Use)], pre: &mut String) -> Result<Vec<Operand>, CodegenError> {
         let store = operands.iter().any(|(e, _)| contains_call(e))
             && operands.iter().filter(|(e, _)| !is_literal(e)).count() > 1;
         let mut out = Vec::new();
@@ -692,24 +809,30 @@ int main(int argc, char** argv) {{
                 (_, Held::Uncounted | Held::Here) | (Use::Look | Use::Lend, Held::ByLocal) => value.code,
                 _ => format!("snk_keep({})", value.code),
             };
-            if usage != Use::Take && matches!(value.held, Held::Here | Held::Elsewhere) {
-                out.push(self.declare_temporary(&kept, pre));
+            let code = if usage != Use::Take && matches!(value.held, Held::Here | Held::Elsewhere) {
+                self.declare_temporary(&kept, pre)
             } else {
                 let name = self.fresh_name("t");
-                pre.push_str(&format!("{}SnkValue {} = {};\n", self.pad, name, kept));
-                out.push(name);
-            }
+                pre.push_str(&format!("{}{} {} = {};\n", self.pad, c_type(value.kind), name, kept));
+                name
+            };
+            out.push(Operand { code, kind: value.kind });
         }
         Ok(out)
     }
 
     fn gen_expr(&mut self, expr: &Expr, pre: &mut String) -> Result<Generated, CodegenError> {
-        let held = if is_uncounted(expr) { Held::Uncounted } else { Held::Here };
-        let new_value = |code: String| Ok(Generated { code, held });
+        // A new value, as C's own type if its kind is known.
+        let new_value = |kind: Kind, code: String| {
+            let held = if kind != Kind::Any || is_uncounted(expr) { Held::Uncounted } else { Held::Here };
+            Ok(Generated { code, held, kind })
+        };
+        // The same, from a runtime function that returns a `SnkValue`.
+        let from_runtime = |kind: Kind, code: String| new_value(kind, unboxed(&code, kind));
         match &expr.kind {
-            ExprKind::DevanagariInteger(i, _) => new_value(format!("snk_val_int({}LL)", i)),
-            ExprKind::DevanagariFloat(f, _) => new_value(format!("snk_val_float({})", c_float(*f))),
-            ExprKind::BoolLiteral(b) => new_value(format!("snk_val_bool({})", if *b { "true" } else { "false" })),
+            ExprKind::DevanagariInteger(i, _) => new_value(Kind::Int, format!("{}LL", i)),
+            ExprKind::DevanagariFloat(f, _) => new_value(Kind::Float, c_float(*f)),
+            ExprKind::BoolLiteral(b) => new_value(Kind::Bool, if *b { "true" } else { "false" }.to_string()),
             ExprKind::StringLiteral(s) => {
                 let name = self.fresh_name("s");
                 self.literals.push_str(&format!(
@@ -718,18 +841,29 @@ int main(int argc, char** argv) {{
                     name,
                     c_string(s)
                 ));
-                Ok(Generated { code: format!("snk_val_literal({}.text)", name), held: Held::Uncounted })
+                let code = format!("snk_val_literal({}.text)", name);
+                Ok(Generated { code, held: Held::Uncounted, kind: Kind::Any })
             }
             ExprKind::Identifier(id) => {
                 let code = match &self.current_struct {
                     Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
                     _ => self.variable_name(id),
                 };
+                let kind = self.kinds.variable(self.body, id);
                 let is_local = id == "स्व" || self.scopes.iter().any(|scope| scope.names.contains_key(id));
-                Ok(Generated { code, held: if is_local { Held::ByLocal } else { Held::Elsewhere } })
+                let held = match kind {
+                    Kind::Any if is_local => Held::ByLocal,
+                    Kind::Any => Held::Elsewhere,
+                    _ => Held::Uncounted,
+                };
+                Ok(Generated { code, held, kind })
             }
             ExprKind::Binary { left, op, right } => {
-                let operands = self.gen_operands(&[(&**left, Use::Look), (&**right, Use::Look)], pre)?;
+                let mut operands = self.gen_operands(&[(&**left, Use::Look), (&**right, Use::Look)], pre)?;
+                let kind = binary_kind(op, operands[0].kind, operands[1].kind);
+                if let Some(code) = plain_binary(op, &operands[0], &operands[1]) {
+                    return new_value(kind, code);
+                }
                 let function = match op {
                     BinaryOp::Add => "snk_add",
                     BinaryOp::Sub => "snk_sub",
@@ -743,13 +877,18 @@ int main(int argc, char** argv) {{
                     BinaryOp::LessEq => "snk_le",
                     BinaryOp::GreaterEq => "snk_ge",
                 };
-                new_value(format!("{}({})", function, operands.join(", ")))
+                let right_c = operands.remove(1).boxed();
+                from_runtime(kind, format!("{}({}, {})", function, operands.remove(0).boxed(), right_c))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let inner_c = self.gen_use(inner, Use::Look, pre)?;
-                match op {
-                    UnaryOp::Not => new_value(format!("snk_not({})", inner_c)),
-                    UnaryOp::Neg => new_value(format!("snk_neg({})", inner_c)),
+                let inner = self.gen_use(inner, Use::Look, pre)?;
+                let kind = unary_kind(op, inner.kind);
+                match (op, inner.kind) {
+                    (UnaryOp::Not, Kind::Bool) => new_value(kind, format!("(!{})", inner.code)),
+                    (UnaryOp::Neg, Kind::Int) => new_value(kind, format!("snk_neg_int({})", inner.code)),
+                    (UnaryOp::Neg, Kind::Float) => new_value(kind, format!("(-{})", inner.code)),
+                    (UnaryOp::Not, _) => from_runtime(kind, format!("snk_not({})", inner.boxed())),
+                    (UnaryOp::Neg, _) => from_runtime(kind, format!("snk_neg({})", inner.boxed())),
                 }
             }
             ExprKind::Call { callee, args } => {
@@ -785,37 +924,64 @@ int main(int argc, char** argv) {{
                     (None, _) => Use::Lend,
                 };
                 let operands: Vec<_> = args.iter().enumerate().map(|(i, arg)| (arg, usage(i))).collect();
-                let args_c = self.gen_operands(&operands, pre)?;
-                new_value(match builtin {
-                    Some("snk_print") => format!("snk_print({})", c_array(&args_c)),
-                    Some(function) => format!("{}({})", function, args_c.join(", ")),
-                    None => format!("{}({})", function_name(callee), args_c.join(", ")),
+                let args = self.gen_operands(&operands, pre)?;
+                let Some(function) = builtin else {
+                    let Some(body) = self.kinds.function(callee) else {
+                        return new_value(Kind::Any, format!("{}({})", function_name(callee), boxed(args).join(", ")));
+                    };
+                    let code = format!("{}({})", function_name(callee), self.gen_arguments(body, args).join(", "));
+                    return new_value(self.kinds.result(body), code);
+                };
+                let kind = builtin_kind(callee).unwrap_or(Kind::Any);
+                if let Some(plain) = plain_math(function) {
+                    if args.iter().all(|arg| arg.kind.is_number()) {
+                        let args_c: Vec<String> = args.into_iter().map(Operand::as_double).collect();
+                        return new_value(kind, format!("{}({})", plain, args_c.join(", ")));
+                    }
+                }
+                let args_c = boxed(args);
+                from_runtime(kind, match function {
+                    "snk_print" => format!("snk_print({})", c_array(&args_c)),
+                    _ => format!("{}({})", function, args_c.join(", ")),
                 })
             }
             ExprKind::MethodCall { target, method, args } => {
                 let on_self = matches!(&target.kind, ExprKind::Identifier(id) if id == "स्व");
                 let mut operands: Vec<_> = args.iter().map(|arg| (arg, Use::Lend)).collect();
                 if let (true, Some(cur_st)) = (on_self, self.current_struct.clone()) {
+                    let args = self.gen_operands(&operands, pre)?;
                     let mut all_args = vec!["_self".to_string()];
-                    all_args.extend(self.gen_operands(&operands, pre)?);
-                    return new_value(format!("{}_{}({})", mangle_ident(&cur_st), mangle_ident(method), all_args.join(", ")));
+                    let mut kind = Kind::Any;
+                    match self.kinds.method(&cur_st, method) {
+                        Some(body) => {
+                            kind = self.kinds.result(body);
+                            all_args.extend(self.gen_arguments(body, args));
+                        }
+                        None => all_args.extend(boxed(args)),
+                    }
+                    let code = format!("{}_{}({})", mangle_ident(&cur_st), mangle_ident(method), all_args.join(", "));
+                    return new_value(kind, code);
                 }
                 operands.insert(0, (&**target, Use::Lend));
-                let operands_c = self.gen_operands(&operands, pre)?;
-                new_value(format!("snk_call{}_{}({})", args.len(), mangle_ident(method), operands_c.join(", ")))
+                let operands_c = boxed(self.gen_operands(&operands, pre)?);
+                let kind = self.kinds.joined_result(&self.kinds.methods_named(method, args.len()));
+                from_runtime(kind, format!("snk_call{}_{}({})", args.len(), mangle_ident(method), operands_c.join(", ")))
             }
             ExprKind::FieldAccess { target, field } => {
                 let field_m = mangle_ident(field);
                 let code = match &target.kind {
                     ExprKind::Identifier(id) if id == "स्व" => format!("_self->{}", field_m),
-                    _ => format!("snk_field_{}({})", field_m, self.gen_use(target, Use::Look, pre)?),
+                    _ => format!("snk_field_{}({})", field_m, self.gen_use(target, Use::Look, pre)?.boxed()),
                 };
-                Ok(Generated { code, held: Held::Elsewhere })
+                match self.kinds.field(field) {
+                    Kind::Any => Ok(Generated { code, held: Held::Elsewhere, kind: Kind::Any }),
+                    kind => from_runtime(kind, code),
+                }
             }
             ExprKind::StructInit { name, fields } => {
                 // Evaluate in the order written, then pass in the order declared.
                 let operands: Vec<_> = fields.iter().map(|(_, value)| (value, Use::Take)).collect();
-                let values = self.gen_operands(&operands, pre)?;
+                let values = boxed(self.gen_operands(&operands, pre)?);
                 let ordered = match self.struct_defs.get(name) {
                     Some(st) => st
                         .fields
@@ -830,21 +996,83 @@ int main(int argc, char** argv) {{
                         .collect(),
                     None => values,
                 };
-                new_value(format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
+                new_value(Kind::Any, format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
             }
             ExprKind::Borrow { expr: inner, .. } => self.gen_expr(inner, pre),
             ExprKind::ArrayLiteral(elements) => {
                 let operands: Vec<_> = elements.iter().map(|element| (element, Use::Take)).collect();
-                let items = self.gen_operands(&operands, pre)?;
-                new_value(format!("snk_list_of({})", c_array(&items)))
+                let items = boxed(self.gen_operands(&operands, pre)?);
+                new_value(Kind::Any, format!("snk_list_of({})", c_array(&items)))
             }
             ExprKind::Index { target, index } => {
                 let parts = self.gen_operands(&[(&**target, Use::Look), (&**index, Use::Look)], pre)?;
                 let made = self.declare_temporary("snk_val_unit()", pre);
-                Ok(Generated { code: format!("snk_index_get({}, &{})", parts.join(", "), made), held: Held::Elsewhere })
+                let function = if parts[1].kind == Kind::Int { "snk_index_at" } else { "snk_index_get" };
+                let code = format!("{}({}, &{})", function, with_plain_index(parts).join(", "), made);
+                Ok(Generated { code, held: Held::Elsewhere, kind: Kind::Any })
             }
         }
     }
+
+    /// Arguments as the C types that the called function takes.
+    fn gen_arguments(&self, body: usize, args: Vec<Operand>) -> Vec<String> {
+        let mut kinds = self.kinds.params(body).into_iter();
+        args.into_iter().map(|arg| arg.as_kind(kinds.next().unwrap_or(Kind::Any))).collect()
+    }
+}
+
+/// A list or text, an index and any other operands, with an index that is known
+/// to be an integer left as it is.
+fn with_plain_index(operands: Vec<Operand>) -> Vec<String> {
+    let as_argument = |(i, operand): (usize, Operand)| match operand.kind {
+        Kind::Int if i == 1 => operand.code,
+        _ => operand.boxed(),
+    };
+    operands.into_iter().enumerate().map(as_argument).collect()
+}
+
+/// The operation on plain C values, or `None` if it needs the runtime's checks.
+fn plain_binary(op: &BinaryOp, left: &Operand, right: &Operand) -> Option<String> {
+    if left.kind != right.kind || !left.is_known() {
+        return None;
+    }
+    let (l, r) = (&left.code, &right.code);
+    let infix = |symbol: &str| Some(format!("({} {} {})", l, symbol, r));
+    let call = |function: &str| Some(format!("{}({}, {})", function, l, r));
+    match (op, left.kind) {
+        (BinaryOp::Equal, _) => infix("=="),
+        (BinaryOp::NotEqual, _) => infix("!="),
+        (_, Kind::Bool) => None,
+        (BinaryOp::Less, _) => infix("<"),
+        (BinaryOp::Greater, _) => infix(">"),
+        (BinaryOp::LessEq, _) => infix("<="),
+        (BinaryOp::GreaterEq, _) => infix(">="),
+        (BinaryOp::Add, Kind::Int) => call("snk_add_int"),
+        (BinaryOp::Sub, Kind::Int) => call("snk_sub_int"),
+        (BinaryOp::Mul, Kind::Int) => call("snk_mul_int"),
+        (BinaryOp::Div, Kind::Int) => call("snk_div_int"),
+        (BinaryOp::Mod, Kind::Int) => call("snk_mod_int"),
+        (BinaryOp::Add, _) => infix("+"),
+        (BinaryOp::Sub, _) => infix("-"),
+        (BinaryOp::Mul, _) => infix("*"),
+        // MSVC rejects a division by a zero that it can see.
+        (BinaryOp::Div, _) => call("snk_div_float"),
+        (BinaryOp::Mod, _) => None,
+    }
+}
+
+/// The C function that does this built-in's work on plain `double`s.
+fn plain_math(builtin: &str) -> Option<&'static str> {
+    Some(match builtin {
+        "snk_to_float" => "",
+        "snk_exp" => "exp",
+        "snk_sqrt" => "sqrt",
+        "snk_log" => "log",
+        "snk_relu" => "snk_relu_float",
+        "snk_max" => "snk_max_float",
+        "snk_min" => "snk_min_float",
+        _ => return None,
+    })
 }
 
 /// C lines that drop these variables.
@@ -951,7 +1179,8 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 
     for compiler in ["gcc", "clang"] {
         let mut command = Command::new(compiler);
-        command.args(["-O2", "-std=c99", "-pthread"]).arg(source).arg("-lm").arg("-o").arg(output_exe);
+        // Clang may otherwise join a product and a sum into one rounding step.
+        command.args(["-O2", "-std=c99", "-ffp-contract=off", "-pthread"]).arg(source).arg("-lm").arg("-o").arg(output_exe);
         match run_compiler(&mut command) {
             Attempt::Built => return Ok(()),
             Attempt::Missing => {}
@@ -965,7 +1194,7 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 }
 
 pub fn generate_c_source(program: &Program) -> Result<String, CodegenError> {
-    let mut cg = CodeGenerator::new();
+    let mut cg = CodeGenerator::new(program);
     cg.generate_c(program)
 }
 
@@ -1115,11 +1344,29 @@ static inline SnkValue snk_keep(SnkValue v) {
    that freeing a deeply nested value does not need a deep stack. */
 typedef struct { SnkList* lists; SnkStruct* structs; } SnkWaiting;
 
+/* Where the last search in a text ended. Programs mostly read a text from start
+   to end, so the next search seldom has far to go. */
+typedef struct {
+    const char* text; /* NULL when nothing is remembered */
+    int64_t idx;      /* character number idx is at `at` */
+    const char* at;
+    int64_t len;      /* in characters, or -1 if not counted yet */
+} SnkPlace;
+#define SNK_PLACES 4 /* so that several texts can be read side by side */
+static SnkPlace snk_places[SNK_PLACES];
+static inline SnkPlace* snk_place(const char* s) { return &snk_places[((uintptr_t)s >> 4) % SNK_PLACES]; }
+/* The memory of a freed text may be used for another */
+static inline void snk_forget_place(const char* s) {
+    SnkPlace* place = snk_place(s);
+    if (place->text == s) place->text = NULL;
+}
+
 static inline void snk_let_go(SnkValue v, SnkWaiting* waiting) {
     if (!snk_is_counted(v)) return;
     int64_t* count = snk_count(v);
     if (*count < 0 || --*count > 0) return;
     if (v.type == SNK_STR) {
+        snk_forget_place(v.as.s);
         snk_free_value(count);
     } else if (v.type == SNK_LIST) {
         *count = (int64_t)(intptr_t)waiting->lists;
@@ -1175,7 +1422,7 @@ static inline void snk_enter(void) {
     if (++snk_call_depth > SNK_MAX_CALL_DEPTH)
         snk_fail("आह्वान-सीमा अतिक्रान्ता (Call stack depth limit exceeded): %d frames (possible infinite recursion)", SNK_MAX_CALL_DEPTH);
 }
-static inline SnkValue snk_leave(SnkValue result) { snk_call_depth--; return result; }
+static inline void snk_leave(void) { snk_call_depth--; }
 
 typedef void (*SnkStart)(void);
 #ifdef _WIN32
@@ -1313,14 +1560,17 @@ static inline SnkValue snk_to_int(SnkValue v) {
 static inline SnkValue snk_sqrt(SnkValue v) { return snk_val_float(sqrt(snk_number(v))); }
 static inline SnkValue snk_exp(SnkValue v) { return snk_val_float(exp(snk_number(v))); }
 static inline SnkValue snk_log(SnkValue v) { return snk_val_float(log(snk_number(v))); }
-static inline SnkValue snk_relu(SnkValue v) { double f = snk_number(v); return snk_val_float(f > 0.0 ? f : 0.0); }
+static inline double snk_relu_float(double f) { return f > 0.0 ? f : 0.0; }
+static inline double snk_max_float(double a, double b) { return a > b ? a : b; }
+static inline double snk_min_float(double a, double b) { return a < b ? a : b; }
+static inline SnkValue snk_relu(SnkValue v) { return snk_val_float(snk_relu_float(snk_number(v))); }
 static inline SnkValue snk_max(SnkValue a, SnkValue b) {
     double fa = snk_number(a), fb = snk_number(b);
-    return snk_val_float(fa > fb ? fa : fb);
+    return snk_val_float(snk_max_float(fa, fb));
 }
 static inline SnkValue snk_min(SnkValue a, SnkValue b) {
     double fa = snk_number(a), fb = snk_number(b);
-    return snk_val_float(fa < fb ? fa : fb);
+    return snk_val_float(snk_min_float(fa, fb));
 }
 
 /* Arithmetic: integers are checked, and never mix with floats */
@@ -1347,15 +1597,51 @@ static inline bool snk_mul_overflows(int64_t a, int64_t b, int64_t* product) {
 #endif
 }
 
+/* On integers. An overflow of a sum shows in its sign. */
+static inline int64_t snk_add_int(int64_t a, int64_t b) {
+    int64_t sum = (int64_t)((uint64_t)a + (uint64_t)b);
+    if (((a ^ sum) & (b ^ sum)) < 0) snk_overflow("योगे अतिप्रवाहः (Integer overflow in addition)");
+    return sum;
+}
+static inline int64_t snk_sub_int(int64_t a, int64_t b) {
+    int64_t difference = (int64_t)((uint64_t)a - (uint64_t)b);
+    if (((a ^ b) & (a ^ difference)) < 0) snk_overflow("व्यवकलने अतिप्रवाहः (Integer overflow in subtraction)");
+    return difference;
+}
+static inline int64_t snk_mul_int(int64_t a, int64_t b) {
+    int64_t product;
+    if (snk_mul_overflows(a, b, &product)) snk_overflow("गुणने अतिप्रवाहः (Integer overflow in multiplication)");
+    return product;
+}
+static inline int64_t snk_div_int(int64_t a, int64_t b) {
+    if (b == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
+    if (a == INT64_MIN && b == -1) snk_overflow("भागहारे अतिप्रवाहः (Integer overflow in division)");
+    return a / b;
+}
+static inline int64_t snk_mod_int(int64_t a, int64_t b) {
+    if (b == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
+    if (a == INT64_MIN && b == -1) snk_overflow("शेषे अतिप्रवाहः (Integer overflow in modulo)");
+    return a % b;
+}
+static inline int64_t snk_neg_int(int64_t a) {
+    if (a == INT64_MIN) snk_overflow("ऋणीकरणे अतिप्रवाहः (Integer overflow in negation)");
+    return -a;
+}
+static inline double snk_div_float(double a, double b) { return a / b; }
+
+/* On any two values */
 static inline SnkValue snk_add(SnkValue a, SnkValue b) {
-    if (SNK_BOTH(SNK_INT)) {
-        if (b.as.i > 0 ? a.as.i > INT64_MAX - b.as.i : a.as.i < INT64_MIN - b.as.i)
-            snk_overflow("योगे अतिप्रवाहः (Integer overflow in addition)");
-        return snk_val_int(a.as.i + b.as.i);
-    }
+    if (SNK_BOTH(SNK_INT)) return snk_val_int(snk_add_int(a.as.i, b.as.i));
     if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f + b.as.f);
     if ((a.type == SNK_STR && (b.type == SNK_STR || b.type == SNK_INT || b.type == SNK_FLOAT)) ||
         (b.type == SNK_STR && (a.type == SNK_INT || a.type == SNK_FLOAT))) {
+        if (SNK_BOTH(SNK_STR)) {
+            size_t first = strlen(a.as.s), second = strlen(b.as.s);
+            char* joined = snk_text_resize(NULL, first + second + 1);
+            memcpy(joined, a.as.s, first);
+            memcpy(joined + first, b.as.s, second + 1);
+            return snk_val_own(joined);
+        }
         SnkBuf text = {0};
         snk_buf_value(&text, a);
         snk_buf_value(&text, b);
@@ -1365,50 +1651,30 @@ static inline SnkValue snk_add(SnkValue a, SnkValue b) {
 }
 
 static inline SnkValue snk_sub(SnkValue a, SnkValue b) {
-    if (SNK_BOTH(SNK_INT)) {
-        if (b.as.i > 0 ? a.as.i < INT64_MIN + b.as.i : a.as.i > INT64_MAX + b.as.i)
-            snk_overflow("व्यवकलने अतिप्रवाहः (Integer overflow in subtraction)");
-        return snk_val_int(a.as.i - b.as.i);
-    }
+    if (SNK_BOTH(SNK_INT)) return snk_val_int(snk_sub_int(a.as.i, b.as.i));
     if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f - b.as.f);
     snk_type_error(SNK_BAD_OPERANDS);
 }
 
 static inline SnkValue snk_mul(SnkValue a, SnkValue b) {
-    if (SNK_BOTH(SNK_INT)) {
-        int64_t product;
-        if (snk_mul_overflows(a.as.i, b.as.i, &product))
-            snk_overflow("गुणने अतिप्रवाहः (Integer overflow in multiplication)");
-        return snk_val_int(product);
-    }
+    if (SNK_BOTH(SNK_INT)) return snk_val_int(snk_mul_int(a.as.i, b.as.i));
     if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f * b.as.f);
     snk_type_error(SNK_BAD_OPERANDS);
 }
 
 static inline SnkValue snk_div(SnkValue a, SnkValue b) {
-    if (SNK_BOTH(SNK_INT)) {
-        if (b.as.i == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
-        if (a.as.i == INT64_MIN && b.as.i == -1) snk_overflow("भागहारे अतिप्रवाहः (Integer overflow in division)");
-        return snk_val_int(a.as.i / b.as.i);
-    }
+    if (SNK_BOTH(SNK_INT)) return snk_val_int(snk_div_int(a.as.i, b.as.i));
     if (SNK_BOTH(SNK_FLOAT)) return snk_val_float(a.as.f / b.as.f);
     snk_type_error(SNK_BAD_OPERANDS);
 }
 
 static inline SnkValue snk_mod(SnkValue a, SnkValue b) {
-    if (SNK_BOTH(SNK_INT)) {
-        if (b.as.i == 0) snk_fail("शून्येन भागः अमान्यः (Division by zero)");
-        if (a.as.i == INT64_MIN && b.as.i == -1) snk_overflow("शेषे अतिप्रवाहः (Integer overflow in modulo)");
-        return snk_val_int(a.as.i % b.as.i);
-    }
+    if (SNK_BOTH(SNK_INT)) return snk_val_int(snk_mod_int(a.as.i, b.as.i));
     snk_type_error(SNK_BAD_OPERANDS);
 }
 
 static inline SnkValue snk_neg(SnkValue a) {
-    if (a.type == SNK_INT) {
-        if (a.as.i == INT64_MIN) snk_overflow("ऋणीकरणे अतिप्रवाहः (Integer overflow in negation)");
-        return snk_val_int(-a.as.i);
-    }
+    if (a.type == SNK_INT) return snk_val_int(snk_neg_int(a.as.i));
     if (a.type == SNK_FLOAT) return snk_val_float(-a.as.f);
     snk_type_error("अमान्या एकपदीय-क्रिया");
 }
@@ -1489,8 +1755,10 @@ static inline SnkValue snk_list_len(SnkValue lv) { return snk_val_int(snk_expect
 
 static inline int64_t snk_expect_index(SnkValue v) {
     if (v.type != SNK_INT) snk_type_error("सूचकः पूर्ण६४ भवेत् (Index must be integer)");
-    if (v.as.i < 0) snk_type_error("ऋणात्मकः सूचकः अमान्यः (Negative index invalid)");
     return v.as.i;
+}
+static inline void snk_check_index(int64_t idx) {
+    if (idx < 0) snk_type_error("ऋणात्मकः सूचकः अमान्यः (Negative index invalid)");
 }
 
 SNK_NORETURN static void snk_list_bounds_error(int64_t idx, int64_t len) {
@@ -1499,11 +1767,14 @@ SNK_NORETURN static void snk_list_bounds_error(int64_t idx, int64_t len) {
 }
 
 /* Takes over v */
-static inline void snk_list_set(SnkValue lv, SnkValue idx_val, SnkValue v) {
-    int64_t idx = snk_expect_index(idx_val);
+static inline void snk_list_set_at(SnkValue lv, int64_t idx, SnkValue v) {
+    snk_check_index(idx);
     if (lv.type != SNK_LIST) snk_type_error("लक्ष्यं सूची नास्ति (Target is not a list)");
     if (idx >= lv.as.list->len) snk_list_bounds_error(idx, lv.as.list->len);
     snk_replace(&lv.as.list->items[idx], v);
+}
+static inline void snk_list_set(SnkValue lv, SnkValue idx_val, SnkValue v) {
+    snk_list_set_at(lv, snk_expect_index(idx_val), v);
 }
 
 /* UTF-8 Utilities. Program text and file contents are always valid UTF-8. */
@@ -1538,16 +1809,46 @@ static inline const char* snk_expect_str(SnkValue v) {
     return v.as.s;
 }
 
-/* Start of character number idx, or the end of the string if it is shorter */
-static inline const char* snk_str_seek(const char* s, int64_t idx) {
-    while (*s && idx > 0) { s += utf8_char_len((unsigned char)*s); idx--; }
+/* Goes on by *count characters, and leaves in *count how many the text lacks */
+static inline const char* snk_str_skip(const char* s, int64_t* count) {
+    while (*s && *count > 0) { s += utf8_char_len((unsigned char)*s); --*count; }
     return s;
 }
 
+/* What is remembered about s, which starts afresh for a new text */
+static inline SnkPlace* snk_remember(const char* s) {
+    SnkPlace* place = snk_place(s);
+    if (place->text != s) { place->text = s; place->idx = 0; place->at = s; place->len = -1; }
+    return place;
+}
+
+/* Start of character number idx, or the end of the text if it is shorter */
+static const char* snk_str_seek(const char* s, int64_t idx) {
+    if (idx < 16) return snk_str_skip(s, &idx); /* not worth remembering */
+    SnkPlace* place = snk_remember(s);
+    if (idx < place->idx / 2) { place->idx = 0; place->at = s; }
+    while (place->idx > idx) {
+        do place->at--; while (((unsigned char)*place->at & 0xC0) == 0x80);
+        place->idx--;
+    }
+    int64_t left = idx - place->idx;
+    place->at = snk_str_skip(place->at, &left);
+    place->idx = idx - left;
+    return place->at;
+}
+
 static inline SnkValue snk_str_len(SnkValue sv) {
-    int64_t count = 0;
-    for (const char* s = snk_expect_str(sv); *s; s += utf8_char_len((unsigned char)*s)) count++;
-    return snk_val_int(count);
+    const char* s = snk_expect_str(sv);
+    int64_t left = 16;
+    const char* end = snk_str_skip(s, &left);
+    if (!*end) return snk_val_int(16 - left);
+    SnkPlace* place = snk_remember(s);
+    if (place->len < 0) {
+        left = INT64_MAX;
+        snk_str_skip(end, &left);
+        place->len = 16 + (INT64_MAX - left);
+    }
+    return snk_val_int(place->len);
 }
 
 /* detail_format receives the index */
@@ -1566,8 +1867,8 @@ static inline SnkValue snk_str_char_at(SnkValue sv, SnkValue idx_val) {
 
 /* An element stays the list's own. A character of a text is new, and is also
    put in *made for the caller to drop. */
-static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val, SnkValue* made) {
-    int64_t idx = snk_expect_index(idx_val);
+static inline SnkValue snk_index_at(SnkValue target, int64_t idx, SnkValue* made) {
+    snk_check_index(idx);
     if (target.type == SNK_LIST) {
         SnkList* l = target.as.list;
         if (idx >= l->len) snk_list_bounds_error(idx, l->len);
@@ -1579,6 +1880,9 @@ static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val, SnkValue
     }
     snk_type_error("सूची वा सूत्रम् अपेक्षितम् (Expected list or string)");
 }
+static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val, SnkValue* made) {
+    return snk_index_at(target, snk_expect_index(idx_val), made);
+}
 
 static inline SnkValue snk_str_slice(SnkValue sv, SnkValue s_val, SnkValue e_val) {
     if (sv.type != SNK_STR || s_val.type != SNK_INT || e_val.type != SNK_INT) snk_type_error("सूत्रं पूर्ण६४ च अपेक्षितौ");
@@ -1586,7 +1890,8 @@ static inline SnkValue snk_str_slice(SnkValue sv, SnkValue s_val, SnkValue e_val
     int64_t end = e_val.as.i > 0 ? e_val.as.i : 0;
     if (end <= start) return snk_val_str("");
     const char* from = snk_str_seek(sv.as.s, start);
-    const char* to = snk_str_seek(from, end - start);
+    int64_t count = end - start;
+    const char* to = snk_str_skip(from, &count);
     return snk_val_strn(from, (size_t)(to - from));
 }
 

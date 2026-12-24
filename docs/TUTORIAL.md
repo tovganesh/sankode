@@ -324,7 +324,7 @@ cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_�
 cargo run -p sankode-cli -- run examples/नमस्ते_जगत्.सङ्
 ```
 
-On the programs measured in the [technical report](../paper/sankode.pdf), native binaries are 4 to 80 times faster than the interpreter. Compared to Python, they range from about 9 times faster (the ReLU network) to about 1.6 times slower (the bigram model).
+On the programs measured in the [README](../README.md), native binaries are about 18 to 180 times faster than the interpreter, about 2.6 to 37 times faster than Python, and take up to about 1.4 times as long as hand-written C. The [technical report](../paper/sankode.pdf) measured an earlier version, whose native code was slower.
 
 ### 10.2 The Dynamic Scripting Engine (`sanskript`)
 A Python-inspired interpreter that executes top-level code directly:
