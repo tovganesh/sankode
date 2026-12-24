@@ -30,6 +30,44 @@ pub fn mangle_ident(s: &str) -> String {
     out
 }
 
+/// A generated C expression, and what must happen to its value.
+struct Generated {
+    code: String,
+    held: Held,
+}
+
+/// Lists, structures and texts are counted: every place that holds one counts
+/// for one, and it is freed when no place is left.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    /// Never counted: a number, a boolean, or text written in the program.
+    Uncounted,
+    /// Held by a local variable, which keeps it for as long as the function runs.
+    ByLocal,
+    /// Held by another place, which a function call might change.
+    Elsewhere,
+    /// Counted for this expression, which must pass it on or drop it.
+    Here,
+}
+
+/// What an operand's value is needed for.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    /// To look at, before anything else runs.
+    Look,
+    /// By a function of the program, which may change where it came from.
+    Lend,
+    /// To store or return. The operation takes over one count.
+    Take,
+}
+
+#[derive(Default)]
+struct Scope {
+    names: HashMap<String, String>,
+    /// C names of the variables to drop when the scope ends.
+    held: Vec<String>,
+}
+
 pub struct CodeGenerator {
     current_struct: Option<String>,
     struct_defs: HashMap<String, StructDecl>,
@@ -37,7 +75,11 @@ pub struct CodeGenerator {
     globals: HashMap<String, String>,
     /// C names of the local variables in scope, innermost block last.
     /// Empty while generating top-level statements outside any block.
-    scopes: Vec<HashMap<String, String>>,
+    scopes: Vec<Scope>,
+    /// Temporaries to drop at the end of the current statement.
+    temporaries: Vec<String>,
+    /// C definitions of the texts written in the program.
+    literals: String,
     next_name: usize,
     pad: String,
 }
@@ -96,6 +138,35 @@ fn is_literal(expr: &Expr) -> bool {
     )
 }
 
+/// Whether the value is always a number, a boolean or nothing. Types cannot
+/// tell, because a value from an untyped list may be used as any type.
+fn is_uncounted(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::DevanagariInteger(..) | ExprKind::DevanagariFloat(..) | ExprKind::BoolLiteral(_) => true,
+        ExprKind::Unary { .. } => true,
+        ExprKind::Binary { op: BinaryOp::Add, left, right } => is_uncounted(left) && is_uncounted(right),
+        ExprKind::Binary { .. } => true,
+        ExprKind::Call { callee, .. } => matches!(
+            callee.as_str(),
+            "मुद्रय" | "अंशाङ्क" | "पूर्णाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम"
+                | "सूची_दैर्घ्यम्" | "सूची_संयोजय" | "सूत्र_दैर्घ्यम्" | "संख्या_पाठ" | "संचिका_लिख" | "संचिका_लेख" | "संचिका_विद्यते"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `name` is given a new value anywhere in these statements.
+fn is_assigned(name: &str, body: &[Statement]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Statement::Assignment { target, .. } => target == name,
+        Statement::If { then_branch, else_branch, .. } => {
+            is_assigned(name, then_branch) || else_branch.as_ref().is_some_and(|body| is_assigned(name, body))
+        }
+        Statement::While { body, .. } => is_assigned(name, body),
+        _ => false,
+    })
+}
+
 fn contains_call(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
@@ -120,6 +191,8 @@ impl CodeGenerator {
             struct_defs: HashMap::new(),
             globals: HashMap::new(),
             scopes: Vec::new(),
+            temporaries: Vec::new(),
+            literals: String::new(),
             next_name: 0,
             pad: String::new(),
         }
@@ -137,6 +210,7 @@ impl CodeGenerator {
         self.scopes
             .last_mut()
             .expect("locals are declared inside a scope")
+            .names
             .insert(name.to_string(), c_name.clone());
         c_name
     }
@@ -145,7 +219,7 @@ impl CodeGenerator {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name))
+            .find_map(|scope| scope.names.get(name))
             .or_else(|| self.globals.get(name))
             .cloned()
             .unwrap_or_else(|| mangle_ident(name))
@@ -200,12 +274,9 @@ impl CodeGenerator {
         out.push_str("/* === Struct Definitions === */\n");
         for (name, st) in &self.struct_defs {
             let sm = mangle_ident(name);
-            out.push_str(&format!("struct {} {{\n", sm));
+            out.push_str(&format!("struct {} {{\n    SnkStruct header;\n", sm));
             for f in &st.fields {
                 out.push_str(&format!("    SnkValue {};\n", mangle_ident(&f.name)));
-            }
-            if st.fields.is_empty() {
-                out.push_str("    char unused; /* C has no empty structs */\n");
             }
             out.push_str("};\n\n");
         }
@@ -217,6 +288,11 @@ impl CodeGenerator {
             let params: Vec<String> = st.fields.iter().map(|f| format!("SnkValue {}", mangle_ident(&f.name))).collect();
             out.push_str(&format!("static inline SnkValue snk_create_{}({}) {{\n", sm, params.join(", ")));
             out.push_str(&format!("    {}* _s = ({}*)snk_alloc(sizeof({}));\n", sm, sm, sm));
+            out.push_str(&format!(
+                "    snk_made();\n    _s->header.count = 1;\n    _s->header.tag = TAG_{};\n    _s->header.field_count = {};\n",
+                sm,
+                st.fields.len()
+            ));
             for f in &st.fields {
                 let fm = mangle_ident(&f.name);
                 out.push_str(&format!("    _s->{} = {};\n", fm, fm));
@@ -289,7 +365,7 @@ impl CodeGenerator {
             for st_name in st_list {
                 let sm = mangle_ident(st_name);
                 get_cases.push_str(&format!("        case TAG_{}: return (({}*)target.as.ptr)->{};\n", sm, sm, fm));
-                set_cases.push_str(&format!("        case TAG_{}: (({}*)target.as.ptr)->{} = value; return;\n", sm, sm, fm));
+                set_cases.push_str(&format!("        case TAG_{}: snk_replace(&(({}*)target.as.ptr)->{}, value); return;\n", sm, sm, fm));
             }
             let missing = format!(
                 "    if (target.type == SNK_PTR) snk_fail(\"अज्ञातः चरः (Undefined variable) '%s'\", {});\n    snk_type_error(\"संरचनायाः क्षेत्रं न लब्धम् (Expected struct for field access)\");\n",
@@ -346,7 +422,8 @@ impl CodeGenerator {
         }
         out.push_str("\n");
 
-        // 8. Implementations of Functions & Methods
+        // 8. Implementations of Functions & Methods, after the texts they use
+        let declarations = std::mem::take(&mut out);
         out.push_str("/* === Function Implementations === */\n");
         let mut has_main = false;
         for func in &functions {
@@ -380,13 +457,23 @@ impl CodeGenerator {
 
         // C main() entrypoint
         let main_call = if !top_stmts.is_empty() || !has_main {
-            "snk_toplevel_run();"
+            "snk_toplevel_run()"
         } else {
-            "snk_main_entry();"
+            "snk_main_entry()"
         };
 
+        // The system takes back what top-level variables hold when the program ends.
+        let mut global_names: Vec<&String> = self.globals.values().collect();
+        global_names.sort();
+        let drop_globals: String = global_names.iter().map(|name| format!("    snk_drop({});\n", name)).collect();
+
         out.push_str(&format!(r#"
-static void snk_start(void) {{ {} }}
+static void snk_start(void) {{
+    snk_drop({});
+#ifdef SNK_CHECK_MEMORY
+{}    fprintf(stderr, "values not freed: %lld\n", (long long)snk_live);
+#endif
+}}
 
 int main(int argc, char** argv) {{
     (void)argc; (void)argv;
@@ -396,15 +483,15 @@ int main(int argc, char** argv) {{
     snk_run(snk_start);
     return 0;
 }}
-"#, main_call));
+"#, main_call, drop_globals));
 
-        Ok(out)
+        Ok(format!("{}/* === Texts === */\n{}\n{}", declarations, self.literals, out))
     }
 
     fn gen_function(&mut self, func: &FunctionDecl, parent_struct: Option<&str>) -> Result<String, CodegenError> {
         let prev_struct = self.current_struct.clone();
         self.current_struct = parent_struct.map(|s| s.to_string());
-        let prev_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let prev_scopes = std::mem::replace(&mut self.scopes, vec![Scope::default()]);
 
         let fn_name = if let Some(st) = parent_struct {
             format!("{}_{}", mangle_ident(st), mangle_ident(&func.name))
@@ -422,11 +509,21 @@ int main(int argc, char** argv) {{
             }
         }
 
+        // The caller keeps the arguments. A parameter that gets a new value
+        // needs a count of its own, to give up when that happens.
         let mut s = format!("SnkValue {}({}) {{\n    snk_enter();\n", fn_name, params.join(", "));
+        for p in func.params.iter().filter(|p| p.name != "स्व" && is_assigned(&p.name, &func.body)) {
+            let c_name = self.variable_name(&p.name);
+            s.push_str(&format!("    snk_keep({});\n", c_name));
+            self.scopes[0].held.push(c_name);
+        }
         for stmt in &func.body {
             s.push_str(&self.gen_stmt(stmt, 1)?);
         }
-        s.push_str("    return snk_leave(snk_val_unit());\n");
+        if !matches!(func.body.last(), Some(Statement::Return { .. })) {
+            s.push_str(&drops(&self.scopes[0].held, "    "));
+            s.push_str("    return snk_leave(snk_val_unit());\n");
+        }
         s.push_str("}\n");
 
         self.scopes = prev_scopes;
@@ -435,17 +532,20 @@ int main(int argc, char** argv) {{
     }
 
     fn gen_block(&mut self, body: &[Statement], indent: usize) -> Result<String, CodegenError> {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(Scope::default());
         let mut s = String::new();
         for stmt in body {
             s.push_str(&self.gen_stmt(stmt, indent)?);
         }
-        self.scopes.pop();
+        let scope = self.scopes.pop().expect("the scope pushed above");
+        if !matches!(body.last(), Some(Statement::Return { .. })) {
+            s.push_str(&drops(&scope.held, &"    ".repeat(indent)));
+        }
         Ok(s)
     }
 
-    /// Generates one statement. Expressions may first need some of their parts
-    /// stored in temporaries (see `gen_operands`); those lines go in `pre`.
+    /// Generates one statement. Expressions may first need temporaries, whose
+    /// declarations go in `pre`. They are dropped when the statement is done.
     fn gen_stmt(&mut self, stmt: &Statement, indent: usize) -> Result<String, CodegenError> {
         let pad = "    ".repeat(indent);
         self.pad = pad.clone();
@@ -453,33 +553,38 @@ int main(int argc, char** argv) {{
         let line = match stmt {
             Statement::VarDecl { name, init, .. } => {
                 // The initialiser still sees any earlier variable of this name.
-                let init_c = self.gen_expr(init, &mut pre)?;
+                let init_c = self.gen_use(init, Use::Take, &mut pre)?;
                 if self.scopes.is_empty() {
-                    format!("{}{} = {};\n", pad, self.variable_name(name), init_c)
+                    replace_variable(&self.variable_name(name), &init_c, &pad)
                 } else {
-                    format!("{}SnkValue {} = {};\n", pad, self.declare_local(name), init_c)
+                    let c_name = self.declare_local(name);
+                    self.scopes.last_mut().expect("checked above").held.push(c_name.clone());
+                    format!("{}SnkValue {} = {};\n", pad, c_name, init_c)
                 }
             }
             Statement::Assignment { target, value, .. } => {
-                let val_c = self.gen_expr(value, &mut pre)?;
-                format!("{}{} = {};\n", pad, self.variable_name(target), val_c)
+                let value_c = self.gen_use(value, Use::Take, &mut pre)?;
+                replace_variable(&self.variable_name(target), &value_c, &pad)
             }
-            Statement::FieldAssignment { target, field, value, .. } => {
-                let val_c = self.gen_expr(value, &mut pre)?;
+            Statement::FieldAssignment { target, field, value, span } => {
                 let field_m = mangle_ident(field);
                 if target == "स्व" {
-                    format!("{}_self->{} = {};\n", pad, field_m, val_c)
+                    let value_c = self.gen_use(value, Use::Take, &mut pre)?;
+                    format!("{}snk_replace(&_self->{}, {});\n", pad, field_m, value_c)
                 } else {
-                    format!("{}snk_set_field_{}({}, {});\n", pad, field_m, self.variable_name(target), val_c)
+                    let target = Expr { kind: ExprKind::Identifier(target.clone()), span: *span };
+                    let parts = self.gen_operands(&[(&target, Use::Look), (value, Use::Take)], &mut pre)?;
+                    format!("{}snk_set_field_{}({});\n", pad, field_m, parts.join(", "))
                 }
             }
             Statement::IndexAssignment { target, index, value, .. } => {
-                let parts = self.gen_operands(&[&**target, &**index, value], &mut pre)?;
+                let operands = [(&**target, Use::Look), (&**index, Use::Look), (value, Use::Take)];
+                let parts = self.gen_operands(&operands, &mut pre)?;
                 format!("{}snk_list_set({});\n", pad, parts.join(", "))
             }
             Statement::If { condition, then_branch, else_branch, .. } => {
-                let cond_c = self.gen_expr(condition, &mut pre)?;
-                let mut s = format!("{}if (snk_to_bool({})) {{\n", pad, cond_c);
+                let condition_c = self.gen_condition(condition, &pad, &mut pre)?;
+                let mut s = format!("{}if ({}) {{\n", pad, condition_c);
                 s.push_str(&self.gen_block(then_branch, indent + 1)?);
                 if let Some(eb) = else_branch {
                     s.push_str(&format!("{}}} else {{\n", pad));
@@ -489,64 +594,142 @@ int main(int argc, char** argv) {{
                 s
             }
             Statement::While { condition, body, .. } => {
-                let mut cond_pre = String::new();
-                self.pad = "    ".repeat(indent + 1);
-                let cond_c = self.gen_expr(condition, &mut cond_pre)?;
-                let mut s = if cond_pre.is_empty() {
-                    format!("{}while (snk_to_bool({})) {{\n", pad, cond_c)
+                let inner_pad = "    ".repeat(indent + 1);
+                let mut condition_pre = String::new();
+                self.pad = inner_pad.clone();
+                let condition_c = self.gen_condition(condition, &inner_pad, &mut condition_pre)?;
+                let mut s = if condition_pre.is_empty() {
+                    format!("{}while ({}) {{\n", pad, condition_c)
                 } else {
                     // The temporaries must be recomputed on every iteration.
-                    format!("{}while (1) {{\n{}{}    if (!snk_to_bool({})) break;\n", pad, cond_pre, pad, cond_c)
+                    format!("{}while (1) {{\n{}{}if (!{}) break;\n", pad, condition_pre, inner_pad, condition_c)
                 };
                 s.push_str(&self.gen_block(body, indent + 1)?);
                 s.push_str(&format!("{}}}\n", pad));
                 s
             }
             Statement::Return { value, .. } => {
-                if let Some(e) = value {
-                    format!("{}return snk_leave({});\n", pad, self.gen_expr(e, &mut pre)?)
+                let value_c = match value {
+                    Some(value) => self.gen_use(value, Use::Take, &mut pre)?,
+                    None => "snk_val_unit()".to_string(),
+                };
+                let mut held = std::mem::take(&mut self.temporaries);
+                held.extend(self.scopes.iter().rev().flat_map(|scope| scope.held.iter().cloned()));
+                if held.is_empty() {
+                    format!("{}return snk_leave({});\n", pad, value_c)
                 } else {
-                    format!("{}return snk_leave(snk_val_unit());\n", pad)
+                    let result = self.fresh_name("r");
+                    format!(
+                        "{}SnkValue {} = {};\n{}{}return snk_leave({});\n",
+                        pad, result, value_c, drops(&held, &pad), pad, result
+                    )
                 }
             }
-            Statement::Expr(expr) => format!("{}{};\n", pad, self.gen_expr(expr, &mut pre)?),
+            Statement::Expr(expr) => {
+                let value = self.gen_expr(expr, &mut pre)?;
+                match value.held {
+                    Held::Here => format!("{}snk_drop({});\n", pad, value.code),
+                    _ => format!("{}{};\n", pad, value.code),
+                }
+            }
         };
-        Ok(pre + &line)
+        let temporaries = std::mem::take(&mut self.temporaries);
+        Ok(pre + &line + &drops(&temporaries, &pad))
+    }
+
+    /// Generates a C condition, with its temporaries already dropped.
+    fn gen_condition(&mut self, condition: &Expr, pad: &str, pre: &mut String) -> Result<String, CodegenError> {
+        let value_c = self.gen_use(condition, Use::Look, pre)?;
+        let temporaries = std::mem::take(&mut self.temporaries);
+        if temporaries.is_empty() {
+            return Ok(format!("snk_to_bool({})", value_c));
+        }
+        let result = self.fresh_name("c");
+        pre.push_str(&format!("{}bool {} = snk_to_bool({});\n", pad, result, value_c));
+        pre.push_str(&drops(&temporaries, pad));
+        Ok(result)
+    }
+
+    /// Declares a temporary that is dropped at the end of the statement.
+    fn declare_temporary(&mut self, value: &str, pre: &mut String) -> String {
+        let name = self.fresh_name("t");
+        pre.push_str(&format!("{}SnkValue {} = {};\n", self.pad, name, value));
+        self.temporaries.push(name.clone());
+        name
+    }
+
+    /// Generates one expression, with its value made ready for `usage`.
+    fn gen_use(&mut self, expr: &Expr, usage: Use, pre: &mut String) -> Result<String, CodegenError> {
+        let value = self.gen_expr(expr, pre)?;
+        Ok(match (usage, value.held) {
+            (_, Held::Uncounted) | (Use::Take, Held::Here) => value.code,
+            (Use::Take, _) => format!("snk_keep({})", value.code),
+            (_, Held::ByLocal) | (Use::Look, Held::Elsewhere) => value.code,
+            // Assigned where it is used, so that nothing is evaluated earlier.
+            (Use::Lend, Held::Elsewhere) => {
+                format!("({} = snk_keep({}))", self.declare_temporary("snk_val_unit()", pre), value.code)
+            }
+            (_, Held::Here) => format!("({} = {})", self.declare_temporary("snk_val_unit()", pre), value.code),
+        })
     }
 
     /// Generates sibling operands that Sankode evaluates left to right.
     ///
     /// C leaves the order of function arguments to the compiler, so when a call
     /// is involved each operand is first stored in a temporary, in order.
-    fn gen_operands(&mut self, exprs: &[&Expr], pre: &mut String) -> Result<Vec<String>, CodegenError> {
-        let store = exprs.iter().any(|e| contains_call(e))
-            && exprs.iter().filter(|e| !is_literal(e)).count() > 1;
+    fn gen_operands(&mut self, operands: &[(&Expr, Use)], pre: &mut String) -> Result<Vec<String>, CodegenError> {
+        let store = operands.iter().any(|(e, _)| contains_call(e))
+            && operands.iter().filter(|(e, _)| !is_literal(e)).count() > 1;
         let mut out = Vec::new();
-        for e in exprs {
-            let c = self.gen_expr(e, pre)?;
-            if store && !is_literal(e) {
-                let temp = self.fresh_name("t");
-                pre.push_str(&format!("{}SnkValue {} = {};\n", self.pad, temp, c));
-                out.push(temp);
+        for &(expr, usage) in operands {
+            if !store || is_literal(expr) {
+                out.push(self.gen_use(expr, usage, pre)?);
+                continue;
+            }
+            // The calls of later operands may change where the value came from.
+            let value = self.gen_expr(expr, pre)?;
+            let kept = match (usage, value.held) {
+                (_, Held::Uncounted | Held::Here) | (Use::Look | Use::Lend, Held::ByLocal) => value.code,
+                _ => format!("snk_keep({})", value.code),
+            };
+            if usage != Use::Take && matches!(value.held, Held::Here | Held::Elsewhere) {
+                out.push(self.declare_temporary(&kept, pre));
             } else {
-                out.push(c);
+                let name = self.fresh_name("t");
+                pre.push_str(&format!("{}SnkValue {} = {};\n", self.pad, name, kept));
+                out.push(name);
             }
         }
         Ok(out)
     }
 
-    fn gen_expr(&mut self, expr: &Expr, pre: &mut String) -> Result<String, CodegenError> {
+    fn gen_expr(&mut self, expr: &Expr, pre: &mut String) -> Result<Generated, CodegenError> {
+        let held = if is_uncounted(expr) { Held::Uncounted } else { Held::Here };
+        let new_value = |code: String| Ok(Generated { code, held });
         match &expr.kind {
-            ExprKind::DevanagariInteger(i, _) => Ok(format!("snk_val_int({}LL)", i)),
-            ExprKind::DevanagariFloat(f, _) => Ok(format!("snk_val_float({})", c_float(*f))),
-            ExprKind::StringLiteral(s) => Ok(format!("snk_val_str({})", c_string(s))),
-            ExprKind::BoolLiteral(b) => Ok(format!("snk_val_bool({})", if *b { "true" } else { "false" })),
-            ExprKind::Identifier(id) => match &self.current_struct {
-                Some(st) if id == "स्व" => Ok(format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st))),
-                _ => Ok(self.variable_name(id)),
-            },
+            ExprKind::DevanagariInteger(i, _) => new_value(format!("snk_val_int({}LL)", i)),
+            ExprKind::DevanagariFloat(f, _) => new_value(format!("snk_val_float({})", c_float(*f))),
+            ExprKind::BoolLiteral(b) => new_value(format!("snk_val_bool({})", if *b { "true" } else { "false" })),
+            ExprKind::StringLiteral(s) => {
+                let name = self.fresh_name("s");
+                self.literals.push_str(&format!(
+                    "static struct {{ int64_t count; char text[{}]; }} {} = {{ SNK_FOREVER, {} }};\n",
+                    s.len() + 1,
+                    name,
+                    c_string(s)
+                ));
+                Ok(Generated { code: format!("snk_val_literal({}.text)", name), held: Held::Uncounted })
+            }
+            ExprKind::Identifier(id) => {
+                let code = match &self.current_struct {
+                    Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
+                    _ => self.variable_name(id),
+                };
+                let is_local = id == "स्व" || self.scopes.iter().any(|scope| scope.names.contains_key(id));
+                Ok(Generated { code, held: if is_local { Held::ByLocal } else { Held::Elsewhere } })
+            }
             ExprKind::Binary { left, op, right } => {
-                let operands = self.gen_operands(&[&**left, &**right], pre)?;
+                let operands = self.gen_operands(&[(&**left, Use::Look), (&**right, Use::Look)], pre)?;
                 let function = match op {
                     BinaryOp::Add => "snk_add",
                     BinaryOp::Sub => "snk_sub",
@@ -560,70 +743,79 @@ int main(int argc, char** argv) {{
                     BinaryOp::LessEq => "snk_le",
                     BinaryOp::GreaterEq => "snk_ge",
                 };
-                Ok(format!("{}({})", function, operands.join(", ")))
+                new_value(format!("{}({})", function, operands.join(", ")))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let inner_c = self.gen_expr(inner, pre)?;
+                let inner_c = self.gen_use(inner, Use::Look, pre)?;
                 match op {
-                    UnaryOp::Not => Ok(format!("snk_not({})", inner_c)),
-                    UnaryOp::Neg => Ok(format!("snk_neg({})", inner_c)),
+                    UnaryOp::Not => new_value(format!("snk_not({})", inner_c)),
+                    UnaryOp::Neg => new_value(format!("snk_neg({})", inner_c)),
                 }
             }
             ExprKind::Call { callee, args } => {
-                let args_c = self.gen_operands(&args.iter().collect::<Vec<_>>(), pre)?;
                 // The same names, and only those, as the interpreter's built-ins.
-                let function = match callee.as_str() {
-                    "मुद्रय" => return Ok(format!("snk_print({})", c_array(&args_c))),
-                    "अंशाङ्क" => "snk_to_float",
-                    "पूर्णाङ्क" => "snk_to_int",
-                    "घाताङ्क" => "snk_exp",
-                    "वर्गमूल" => "snk_sqrt",
-                    "लॉग" => "snk_log",
-                    "रेलू" => "snk_relu",
-                    "महत्तम" => "snk_max",
-                    "न्यूनतम" => "snk_min",
-                    "सूची_सृज" => "snk_list_create",
-                    "सूची_दैर्घ्यम्" => "snk_list_len",
-                    "सूची_संयोजय" => "snk_list_append",
-                    "सूची_संयोग" => "snk_list_join",
-                    "सूत्र_विभाजय" => "snk_str_split",
-                    "सूत्र_अंश" => "snk_str_slice",
-                    "सूत्र_वर्ण" => "snk_str_char_at",
-                    "सूत्र_दैर्घ्यम्" => "snk_str_len",
-                    "सूत्र_रूप" => "snk_to_str",
-                    "संख्या_पाठ" => "snk_str_to_num",
-                    "संचिका_पठ" => "snk_file_read",
-                    "संचिका_लिख" | "संचिका_लेख" => "snk_file_write",
-                    "संचिका_विद्यते" => "snk_file_exists",
-                    _ => return Ok(format!("{}({})", function_name(callee), args_c.join(", "))),
+                let builtin = match callee.as_str() {
+                    "मुद्रय" => Some("snk_print"),
+                    "अंशाङ्क" => Some("snk_to_float"),
+                    "पूर्णाङ्क" => Some("snk_to_int"),
+                    "घाताङ्क" => Some("snk_exp"),
+                    "वर्गमूल" => Some("snk_sqrt"),
+                    "लॉग" => Some("snk_log"),
+                    "रेलू" => Some("snk_relu"),
+                    "महत्तम" => Some("snk_max"),
+                    "न्यूनतम" => Some("snk_min"),
+                    "सूची_सृज" => Some("snk_list_create"),
+                    "सूची_दैर्घ्यम्" => Some("snk_list_len"),
+                    "सूची_संयोजय" => Some("snk_list_append"),
+                    "सूची_संयोग" => Some("snk_list_join"),
+                    "सूत्र_विभाजय" => Some("snk_str_split"),
+                    "सूत्र_अंश" => Some("snk_str_slice"),
+                    "सूत्र_वर्ण" => Some("snk_str_char_at"),
+                    "सूत्र_दैर्घ्यम्" => Some("snk_str_len"),
+                    "सूत्र_रूप" => Some("snk_to_str"),
+                    "संख्या_पाठ" => Some("snk_str_to_num"),
+                    "संचिका_पठ" => Some("snk_file_read"),
+                    "संचिका_लिख" | "संचिका_लेख" => Some("snk_file_write"),
+                    "संचिका_विद्यते" => Some("snk_file_exists"),
+                    _ => None,
                 };
-                Ok(format!("{}({})", function, args_c.join(", ")))
+                let usage = |i: usize| match (builtin, i) {
+                    (Some("snk_list_append"), 1) => Use::Take,
+                    (Some(_), _) => Use::Look,
+                    (None, _) => Use::Lend,
+                };
+                let operands: Vec<_> = args.iter().enumerate().map(|(i, arg)| (arg, usage(i))).collect();
+                let args_c = self.gen_operands(&operands, pre)?;
+                new_value(match builtin {
+                    Some("snk_print") => format!("snk_print({})", c_array(&args_c)),
+                    Some(function) => format!("{}({})", function, args_c.join(", ")),
+                    None => format!("{}({})", function_name(callee), args_c.join(", ")),
+                })
             }
             ExprKind::MethodCall { target, method, args } => {
                 let on_self = matches!(&target.kind, ExprKind::Identifier(id) if id == "स्व");
+                let mut operands: Vec<_> = args.iter().map(|arg| (arg, Use::Lend)).collect();
                 if let (true, Some(cur_st)) = (on_self, self.current_struct.clone()) {
                     let mut all_args = vec!["_self".to_string()];
-                    all_args.extend(self.gen_operands(&args.iter().collect::<Vec<_>>(), pre)?);
-                    return Ok(format!("{}_{}({})", mangle_ident(&cur_st), mangle_ident(method), all_args.join(", ")));
+                    all_args.extend(self.gen_operands(&operands, pre)?);
+                    return new_value(format!("{}_{}({})", mangle_ident(&cur_st), mangle_ident(method), all_args.join(", ")));
                 }
-                let mut operands: Vec<&Expr> = vec![&**target];
-                operands.extend(args.iter());
+                operands.insert(0, (&**target, Use::Lend));
                 let operands_c = self.gen_operands(&operands, pre)?;
-                Ok(format!("snk_call{}_{}({})", args.len(), mangle_ident(method), operands_c.join(", ")))
+                new_value(format!("snk_call{}_{}({})", args.len(), mangle_ident(method), operands_c.join(", ")))
             }
             ExprKind::FieldAccess { target, field } => {
                 let field_m = mangle_ident(field);
-                if let ExprKind::Identifier(id) = &target.kind {
-                    if id == "स्व" {
-                        return Ok(format!("_self->{}", field_m));
-                    }
-                }
-                let target_c = self.gen_expr(target, pre)?;
-                Ok(format!("snk_field_{}({})", field_m, target_c))
+                let code = match &target.kind {
+                    ExprKind::Identifier(id) if id == "स्व" => format!("_self->{}", field_m),
+                    _ => format!("snk_field_{}({})", field_m, self.gen_use(target, Use::Look, pre)?),
+                };
+                Ok(Generated { code, held: Held::Elsewhere })
             }
             ExprKind::StructInit { name, fields } => {
                 // Evaluate in the order written, then pass in the order declared.
-                let values = self.gen_operands(&fields.iter().map(|(_, e)| e).collect::<Vec<_>>(), pre)?;
+                let operands: Vec<_> = fields.iter().map(|(_, value)| (value, Use::Take)).collect();
+                let values = self.gen_operands(&operands, pre)?;
                 let ordered = match self.struct_defs.get(name) {
                     Some(st) => st
                         .fields
@@ -638,19 +830,32 @@ int main(int argc, char** argv) {{
                         .collect(),
                     None => values,
                 };
-                Ok(format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
+                new_value(format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
             }
             ExprKind::Borrow { expr: inner, .. } => self.gen_expr(inner, pre),
             ExprKind::ArrayLiteral(elements) => {
-                let items = self.gen_operands(&elements.iter().collect::<Vec<_>>(), pre)?;
-                Ok(format!("snk_list_of({})", c_array(&items)))
+                let operands: Vec<_> = elements.iter().map(|element| (element, Use::Take)).collect();
+                let items = self.gen_operands(&operands, pre)?;
+                new_value(format!("snk_list_of({})", c_array(&items)))
             }
             ExprKind::Index { target, index } => {
-                let parts = self.gen_operands(&[&**target, &**index], pre)?;
-                Ok(format!("snk_index_get({})", parts.join(", ")))
+                let parts = self.gen_operands(&[(&**target, Use::Look), (&**index, Use::Look)], pre)?;
+                let made = self.declare_temporary("snk_val_unit()", pre);
+                Ok(Generated { code: format!("snk_index_get({}, &{})", parts.join(", "), made), held: Held::Elsewhere })
             }
         }
     }
+}
+
+/// C lines that drop these variables.
+fn drops(names: &[String], pad: &str) -> String {
+    names.iter().map(|name| format!("{}snk_drop({});\n", pad, name)).collect()
+}
+
+/// C line that gives a variable a new value. The value comes first: working it
+/// out may itself change a top-level variable.
+fn replace_variable(name: &str, value: &str, pad: &str) -> String {
+    format!("{}{{ SnkValue next = {}; SnkValue old = {}; {} = next; snk_drop(old); }}\n", pad, value, name, name)
 }
 
 /// What a C compiler run came to: built, not installed, or failed with a message.
@@ -808,7 +1013,11 @@ typedef enum {
 typedef struct SnkValue SnkValue;
 typedef struct SnkList SnkList;
 
+/* Lists, structures and texts start with the number of places that hold them.
+   A value is freed when that number falls to zero. */
+#define SNK_FOREVER INT64_MIN /* text written in the program is never freed */
 struct SnkList {
+    int64_t count;
     SnkValue* items;
     int64_t len;
     int64_t cap;
@@ -821,11 +1030,18 @@ struct SnkValue {
         int64_t i;
         double f;
         bool b;
-        char* s;
+        char* s; /* the count is in the 8 bytes before the text */
         SnkList* list;
         void* ptr;
     } as;
 };
+
+/* A structure is this header and then its fields, each one a SnkValue. */
+typedef struct {
+    int64_t count;
+    int32_t tag;
+    int32_t field_count;
+} SnkStruct;
 
 /* Errors: the interpreter's messages, then exit code 1 */
 SNK_NORETURN static void snk_fail(const char* format, ...) {
@@ -853,6 +1069,96 @@ static void* snk_realloc(void* old, size_t size) {
     return p;
 }
 static void* snk_alloc(size_t size) { return snk_realloc(NULL, size); }
+
+/* Text with room for its count in front. New text is held by one place. */
+static char* snk_text_resize(char* s, size_t size) {
+    int64_t* block = (int64_t*)snk_realloc(s ? (int64_t*)(void*)s - 1 : NULL, sizeof(int64_t) + size);
+    *block = 1;
+    return (char*)(block + 1);
+}
+
+#ifdef SNK_CHECK_MEMORY
+/* For tests: counts the values in use, and keeps freed ones, marked, so that a
+   later use is noticed. */
+#define SNK_FREED (INT64_MIN / 2)
+static int64_t snk_live = 0;
+static void snk_made(void) { snk_live++; }
+static void snk_free_value(int64_t* count) { snk_live--; *count = SNK_FREED; }
+static void snk_free_items(SnkValue* items) { (void)items; }
+#else
+static inline void snk_made(void) {}
+static inline void snk_free_value(int64_t* count) { free(count); }
+static inline void snk_free_items(SnkValue* items) { free(items); }
+#endif
+
+/* The count of a text, list or structure */
+static inline int64_t* snk_count(SnkValue v) {
+    int64_t* count = v.type == SNK_STR ? (int64_t*)(void*)v.as.s - 1 : (int64_t*)v.as.ptr;
+#ifdef SNK_CHECK_MEMORY
+    if (*count == SNK_FREED) { fputs("value used after it was freed\n", stderr); abort(); }
+#endif
+    return count;
+}
+
+static inline bool snk_is_counted(SnkValue v) { return v.type >= SNK_STR; }
+
+/* One more place holds v */
+static inline SnkValue snk_keep(SnkValue v) {
+    if (snk_is_counted(v)) {
+        int64_t* count = snk_count(v);
+        if (*count > 0) ++*count;
+    }
+    return v;
+}
+
+/* Values whose count fell to zero wait here, linked through their counts, so
+   that freeing a deeply nested value does not need a deep stack. */
+typedef struct { SnkList* lists; SnkStruct* structs; } SnkWaiting;
+
+static inline void snk_let_go(SnkValue v, SnkWaiting* waiting) {
+    if (!snk_is_counted(v)) return;
+    int64_t* count = snk_count(v);
+    if (*count < 0 || --*count > 0) return;
+    if (v.type == SNK_STR) {
+        snk_free_value(count);
+    } else if (v.type == SNK_LIST) {
+        *count = (int64_t)(intptr_t)waiting->lists;
+        waiting->lists = v.as.list;
+    } else {
+        *count = (int64_t)(intptr_t)waiting->structs;
+        waiting->structs = (SnkStruct*)v.as.ptr;
+    }
+}
+
+static void snk_drop_counted(SnkValue v) {
+    SnkWaiting waiting = { NULL, NULL };
+    snk_let_go(v, &waiting);
+    while (waiting.lists || waiting.structs) {
+        if (waiting.lists) {
+            SnkList* l = waiting.lists;
+            waiting.lists = (SnkList*)(intptr_t)l->count;
+            for (int64_t i = 0; i < l->len; i++) snk_let_go(l->items[i], &waiting);
+            snk_free_items(l->items);
+            snk_free_value(&l->count);
+        } else {
+            SnkStruct* st = waiting.structs;
+            SnkValue* fields = (SnkValue*)(void*)(st + 1);
+            waiting.structs = (SnkStruct*)(intptr_t)st->count;
+            for (int32_t i = 0; i < st->field_count; i++) snk_let_go(fields[i], &waiting);
+            snk_free_value(&st->count);
+        }
+    }
+}
+
+/* One place fewer holds v */
+static inline void snk_drop(SnkValue v) { if (snk_is_counted(v)) snk_drop_counted(v); }
+
+/* Puts v, which the caller gives up, in the place of an older value */
+static inline void snk_replace(SnkValue* place, SnkValue v) {
+    SnkValue old = *place;
+    *place = v;
+    snk_drop(old);
+}
 
 /* Values */
 static inline SnkValue snk_val_unit() { SnkValue v; v.type = SNK_UNIT; v.type_tag = 0; v.as.i = 0; return v; }
@@ -892,15 +1198,17 @@ static void snk_run(SnkStart start) {
 }
 #endif
 
-/* Takes ownership of s */
-static inline SnkValue snk_val_own(char* s) { SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = s; return v; }
+/* Takes over a text made by snk_text_resize */
+static inline SnkValue snk_val_own(char* s) { SnkValue v; snk_made(); v.type = SNK_STR; v.type_tag = 0; v.as.s = s; return v; }
 static inline SnkValue snk_val_strn(const char* s, size_t len) {
-    char* copy = (char*)snk_alloc(len + 1);
+    char* copy = snk_text_resize(NULL, len + 1);
     memcpy(copy, s, len);
     copy[len] = '\0';
     return snk_val_own(copy);
 }
 static inline SnkValue snk_val_str(const char* s) { return snk_val_strn(s, strlen(s)); }
+/* Text written in the program: text[] follows a count of SNK_FOREVER */
+static inline SnkValue snk_val_literal(char* s) { SnkValue v; v.type = SNK_STR; v.type_tag = 0; v.as.s = s; return v; }
 static inline SnkValue snk_val_list(SnkList* l) { SnkValue v; v.type = SNK_LIST; v.type_tag = 0; v.as.list = l; return v; }
 static inline SnkValue snk_val_ptr(void* p, int32_t tag) { SnkValue v; v.type = SNK_PTR; v.type_tag = tag; v.as.ptr = p; return v; }
 
@@ -917,12 +1225,13 @@ typedef struct { char* s; size_t len; size_t cap; } SnkBuf;
 static void snk_buf_put(SnkBuf* b, const char* s, size_t n) {
     if (b->len + n + 1 > b->cap) {
         b->cap = (b->len + n + 1) * 2;
-        b->s = (char*)snk_realloc(b->s, b->cap);
+        b->s = snk_text_resize(b->s, b->cap);
     }
     memcpy(b->s + b->len, s, n);
     b->len += n;
     b->s[b->len] = '\0';
 }
+static void snk_buf_free(SnkBuf* b) { free((int64_t*)(void*)b->s - 1); }
 static void snk_buf_text(SnkBuf* b, const char* s) { snk_buf_put(b, s, strlen(s)); }
 
 static void snk_buf_number(SnkBuf* b, const char* ascii) {
@@ -972,7 +1281,7 @@ static void snk_buf_value(SnkBuf* b, SnkValue v) {
 
 static inline SnkValue snk_to_str(SnkValue v) {
     SnkBuf b = {0};
-    if (v.type == SNK_STR) return v;
+    if (v.type == SNK_STR) return snk_keep(v);
     snk_buf_value(&b, v);
     return snk_val_own(b.s);
 }
@@ -982,7 +1291,7 @@ static inline SnkValue snk_print(int count, const SnkValue* values) {
     for (int i = 0; i < count; i++) snk_buf_value(&b, values[i]);
     snk_buf_put(&b, "\n", 1);
     fwrite(b.s, 1, b.len, stdout);
-    free(b.s);
+    snk_buf_free(&b);
     return snk_val_unit();
 }
 
@@ -1132,6 +1441,8 @@ SNK_ORDERING(snk_ge, >=)
 /* List Operations */
 static inline SnkList* snk_alloc_list(int64_t cap) {
     SnkList* l = (SnkList*)snk_alloc(sizeof(SnkList));
+    snk_made();
+    l->count = 1;
     l->cap = cap > 8 ? cap : 8;
     l->len = 0;
     if ((uint64_t)l->cap > SIZE_MAX / sizeof(SnkValue)) snk_fail("स्मृतिः अपर्याप्ता (Out of memory)");
@@ -1147,6 +1458,7 @@ static inline void snk_list_push(SnkList* l, SnkValue v) {
     l->items[l->len++] = v;
 }
 
+/* Takes over the values */
 static inline SnkValue snk_list_of(int64_t count, const SnkValue* values) {
     SnkList* l = snk_alloc_list(count);
     for (int64_t i = 0; i < count; i++) l->items[i] = values[i];
@@ -1157,7 +1469,7 @@ static inline SnkValue snk_list_of(int64_t count, const SnkValue* values) {
 static inline SnkValue snk_list_create(SnkValue len_val, SnkValue def_val) {
     if (len_val.type != SNK_INT || len_val.as.i < 0) snk_type_error("आकारः पूर्ण६४ भवेत्");
     SnkList* l = snk_alloc_list(len_val.as.i);
-    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = def_val;
+    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = snk_keep(def_val);
     l->len = len_val.as.i;
     return snk_val_list(l);
 }
@@ -1167,6 +1479,7 @@ static inline SnkList* snk_expect_list(SnkValue v) {
     return v.as.list;
 }
 
+/* Takes over v */
 static inline SnkValue snk_list_append(SnkValue lv, SnkValue v) {
     snk_list_push(snk_expect_list(lv), v);
     return snk_val_unit();
@@ -1185,11 +1498,12 @@ SNK_NORETURN static void snk_list_bounds_error(int64_t idx, int64_t len) {
              (long long)idx, (long long)len);
 }
 
+/* Takes over v */
 static inline void snk_list_set(SnkValue lv, SnkValue idx_val, SnkValue v) {
     int64_t idx = snk_expect_index(idx_val);
     if (lv.type != SNK_LIST) snk_type_error("लक्ष्यं सूची नास्ति (Target is not a list)");
     if (idx >= lv.as.list->len) snk_list_bounds_error(idx, lv.as.list->len);
-    lv.as.list->items[idx] = v;
+    snk_replace(&lv.as.list->items[idx], v);
 }
 
 /* UTF-8 Utilities. Program text and file contents are always valid UTF-8. */
@@ -1250,7 +1564,9 @@ static inline SnkValue snk_str_char_at(SnkValue sv, SnkValue idx_val) {
         "अमान्या क्रिया (Type mismatch / Invalid operation): सूचकातिक्रमः (Index out of bounds): %lld");
 }
 
-static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val) {
+/* An element stays the list's own. A character of a text is new, and is also
+   put in *made for the caller to drop. */
+static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val, SnkValue* made) {
     int64_t idx = snk_expect_index(idx_val);
     if (target.type == SNK_LIST) {
         SnkList* l = target.as.list;
@@ -1258,7 +1574,7 @@ static inline SnkValue snk_index_get(SnkValue target, SnkValue idx_val) {
         return l->items[idx];
     }
     if (target.type == SNK_STR) {
-        return snk_str_char(target.as.s, idx,
+        return *made = snk_str_char(target.as.s, idx,
             "अमान्या क्रिया (Type mismatch / Invalid operation): सूचकातिक्रमः (Index out of bounds): सूचकः %lld");
     }
     snk_type_error("सूची वा सूत्रम् अपेक्षितम् (Expected list or string)");
@@ -1401,8 +1717,10 @@ static inline SnkValue snk_file_read(SnkValue pv) {
 
 static inline SnkValue snk_file_write(SnkValue pv, SnkValue cv) {
     const char* path = snk_expect_path(pv);
-    const char* content = snk_to_str(cv).as.s;
-    char* parent = snk_val_str(path).as.s;
+    SnkValue text = snk_to_str(cv);
+    const char* content = text.as.s;
+    char* parent = (char*)snk_alloc(strlen(path) + 1);
+    strcpy(parent, path);
     for (size_t i = 1; parent[i]; i++) {
         if (snk_is_separator(parent[i])) {
             char separator = parent[i];
@@ -1417,6 +1735,7 @@ static inline SnkValue snk_file_write(SnkValue pv, SnkValue cv) {
     size_t len = strlen(content);
     bool written = fwrite(content, 1, len, f) == len;
     if (fclose(f) != 0 || !written) snk_file_error("संचिका-लेखन-दोषः", path, strerror(errno));
+    snk_drop(text);
     return snk_val_unit();
 }
 

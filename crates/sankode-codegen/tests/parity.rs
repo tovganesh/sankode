@@ -1,9 +1,11 @@
 //! Runs each program in the interpreter and as a native binary, and requires
-//! the same printed lines and the same runtime error from both.
+//! the same printed lines and the same runtime error from both. The native
+//! binaries also check their own memory: nothing may be used after it is freed,
+//! and a program that ends normally must have freed everything.
 //!
 //! These tests need a C compiler. Without one they print a notice and pass.
 
-use sankode_codegen::{compile_program_to_binary, CodegenError};
+use sankode_codegen::{compile_to_binary, generate_c_source, CodegenError};
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
 use sankode_parser::Parser;
@@ -42,7 +44,8 @@ fn run_both(source: &str) -> Option<(Outcome, Outcome)> {
     let interpreted = Outcome { lines, error };
 
     let exe = temp_path(if cfg!(windows) { "_सङ्कलितम्.exe" } else { "_सङ्कलितम्" });
-    match compile_program_to_binary(&program, &exe) {
+    let c_code = format!("#define SNK_CHECK_MEMORY\n{}", generate_c_source(&program).expect("C code"));
+    match compile_to_binary(&c_code, &exe, None) {
         Ok(()) => {}
         Err(CodegenError::NoCompiler) => {
             eprintln!("skipped: no C compiler found");
@@ -55,6 +58,7 @@ fn run_both(source: &str) -> Option<(Outcome, Outcome)> {
 
     let stderr = String::from_utf8(output.stderr).unwrap();
     let error = if output.status.success() {
+        assert_eq!(stderr.trim_end(), "values not freed: 0", "native memory");
         None
     } else {
         Some(stderr.trim_end().trim_start_matches(ERROR_PREFIX).to_string())
@@ -429,5 +433,75 @@ fn returning_from_calls_frees_their_depth() {
          क्रिया मुख्य() -> रिक्त\nमान प = पेटी(मानम्: १)।\nमान विकार्य योगः = ०।\n\
          यावत् योगः < १००००\nरिक्ता()।\nशीघ्रम्()।\nयोगः = योगः + प.पश्य()।\nइति\nमुद्रय(योगः)।\nइति\n",
         &["१००००"],
+    );
+}
+
+// --- Freeing memory ----------------------------------------------------------
+
+#[test]
+fn values_replaced_or_going_out_of_scope_are_freed() {
+    assert_prints(
+        "संरचना पेटी\nनाम: सूत्र।\nस: सूची।\nइति\n\
+         क्रिया योगः(क: सूत्र, ख: सूत्र) -> सूत्र\nमान ग = क + ख।\nयदि ग == \"\"\nप्रति क।\nइति\nप्रति ग + \"!\"।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\n\
+         मान विकार्य पाठ = \"\"।\nमान विकार्य इ = ०।\n\
+         यावत् इ < ५\nमान अस्थायि = [पाठ + \"क\", \"ख\" + इ]।\nपाठ = योगः(अस्थायि[०], अस्थायि[१])।\nइ = इ + १।\nइति\n\
+         मान विकार्य प = पेटी(नाम: पाठ + \"अ\", स: [पाठ, \"आ\" + १])।\n\
+         प.नाम = प.नाम + \"इ\"।\nप.स[०] = \"ई\" + २।\nप.स = [प.स[०], प.नाम]।\n\
+         मुद्रय(प)।\nमुद्रय(सूत्र_दैर्घ्यम्(पाठ + पाठ), पाठ == पाठ + \"\")।\nइति\n",
+        &["पेटी(नाम: कख०!कख१!कख२!कख३!कख४!अइ, स: [ई२, कख०!कख१!कख२!कख३!कख४!अइ])", "४०सत्यम्"],
+    );
+}
+
+#[test]
+fn a_value_in_several_places_is_freed_once() {
+    assert_prints(
+        "क्रिया मुख्य() -> रिक्त\n\
+         मान विकार्य म = सूची_सृज(३, [०])।\nम[०][०] = ५।\nमुद्रय(म)।\nम[१] = [७]।\nमुद्रय(म)।\n\
+         मान ग: सूची = [[\"क\" + १]]।\nमान क = ग[०]।\nमान ख = ग[०]।\nमुद्रय(क, ख, ग)।\nइति\n",
+        &["[[५], [५], [५]]", "[[५], [७], [५]]", "[क१][क१][[क१]]"],
+    );
+}
+
+#[test]
+fn an_argument_survives_when_its_source_changes_during_the_call() {
+    assert_prints(
+        "मान विकार्य नाम = \"क\" + १।\n\
+         क्रिया बदल(पुरा: सूत्र) -> सूत्र\nनाम = \"ख\" + २।\nमान अन्यत् = \"ग\" + ३।\nप्रति पुरा + नाम + अन्यत्।\nइति\n\
+         क्रिया तत्(पुरा: सूत्र, स: चलऋण सूची[सूत्र]) -> सूत्र\nस[०] = \"घ\" + ४।\nप्रति पुरा + स[०]।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमुद्रय(बदल(नाम))।\nमुद्रय(नाम + बदल(नाम))।\n\
+         मान विकार्य स = [\"च\" + ५]।\nमुद्रय(तत्(स[०], चलऋण स))।\nमुद्रय(स[०] + तत्(\"छ\", चलऋण स))।\nइति\n",
+        &["क१ख२ग३", "ख२ख२ख२ग३", "च५घ४", "घ४छघ४"],
+    );
+}
+
+#[test]
+fn a_parameter_that_gets_a_new_value_leaves_the_callers_value_alone() {
+    assert_prints(
+        "क्रिया अन्यत्(स: चलऋण सूची[पूर्ण६४], त: चलऋण सूची[पूर्ण६४]) -> रिक्त\nस = त।\nस[०] = ९।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nमान विकार्य क = [१]।\nमान विकार्य ख = [२]।\nअन्यत्(चलऋण क, चलऋण ख)।\nमुद्रय(क, ख)।\nइति\n",
+        &["[१][९]"],
+    );
+}
+
+#[test]
+fn values_are_freed_on_every_way_out_of_a_function() {
+    assert_prints(
+        "संरचना अ\nन: सूत्र।\nइति\n\
+         विधान अ\nक्रिया वद(स्व, क: सूत्र) -> सूत्र\nमान ल = स्व.न + क।\n\
+         यावत् सत्यम्\nमान म = ल + \"-\"।\nयदि म == \"\"\nप्रति म।\nअन्यथा\nमान ख = [म, ल]।\nप्रति ख[०] + ख[१]।\nइति\nइति\nइति\nइति\n\
+         क्रिया नवः() -> अ\nप्रति अ(न: \"न\" + १)।\nइति\n\
+         क्रिया मुख्य() -> रिक्त\nनवः()।\nमुद्रय(नवः().वद(\"प\" + २), नवः().न, [\"क\" + १, \"ख\"][०])।\n\
+         यावत् (नवः().न)[१] != \"१\"\nमुद्रय(\"न\")।\nइति\nइति\n",
+        &["न१प२-न१प२न१क१"],
+    );
+}
+
+#[test]
+fn a_very_deeply_nested_value_can_be_freed() {
+    assert_prints(
+        "क्रिया मुख्य() -> रिक्त\nमान विकार्य स: सूची = []।\nमान विकार्य इ = ०।\n\
+         यावत् इ < ३०००\nमान त: सूची = स।\nस = [त]।\nइ = इ + १।\nइति\nमुद्रय(सूची_दैर्घ्यम्(स))।\nइति\n",
+        &["१"],
     );
 }
