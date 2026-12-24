@@ -242,7 +242,7 @@ Sankode has a simplified ownership check inspired by Rust. It finds common mista
 > - A value read from a `सूची` whose element type is not known is not followed. Name the type, as in `सूची[पूर्ण६४]`, to have it checked.
 > - `सूची_सृज(३, [०])` puts the same inner list in all three places, and does not copy it.
 >
-> Neither leads to a memory error at present, because the interpreter uses reference counting and native binaries never free memory.
+> Neither leads to a memory error at present, because both the interpreter and native binaries count references, and free a value only when nothing holds it any more.
 
 ### 9.1 Move Semantics (स्वामित्व-हस्तान्तरणम्)
 Assigning a non-copy value or passing it to another function transfers ownership:
@@ -324,7 +324,7 @@ cargo run -p sankode-cli -- build examples/शाकुन्तल_ऋजु_�
 cargo run -p sankode-cli -- run examples/नमस्ते_जगत्.सङ्
 ```
 
-On the programs measured in the [technical report](../paper/sankode.pdf), native binaries are 4 to 80 times faster than the interpreter. Compared to Python, they range from about 9 times faster (the ReLU network) to about 1.6 times slower (the bigram model). Native binaries do not free memory, so long-running programs are not practical yet.
+On the programs measured in the [technical report](../paper/sankode.pdf), native binaries are 4 to 80 times faster than the interpreter. Compared to Python, they range from about 9 times faster (the ReLU network) to about 1.6 times slower (the bigram model).
 
 ### 10.2 The Dynamic Scripting Engine (`sanskript`)
 A Python-inspired interpreter that executes top-level code directly:
@@ -617,7 +617,7 @@ To facilitate comparative understanding for engineers coming from C and Python b
 #### Key Architectural Observations
 
 1. **Memory & Ownership (`स्वामित्वम्`)**:
-   - **Sankode**: A simplified compile-time ownership check, which is not a guarantee of memory safety. The interpreter uses reference counting. Native binaries have no garbage collection pauses, but never free memory.
+   - **Sankode**: A simplified compile-time ownership check, which is not a guarantee of memory safety. Both the interpreter and native binaries free memory by reference counting, without a cycle collector.
    - **Python**: Relies on reference counting and a cyclic garbage collector, so memory is managed automatically at run time.
    - **C**: Manual allocation via `calloc()` and `free()`, requiring rigorous manual tracking of memory lifetimes.
 
