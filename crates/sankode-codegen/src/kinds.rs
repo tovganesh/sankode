@@ -51,7 +51,9 @@ pub fn binary_kind(op: &BinaryOp, left: Kind, right: Kind) -> Kind {
         | BinaryOp::Less
         | BinaryOp::Greater
         | BinaryOp::LessEq
-        | BinaryOp::GreaterEq => Kind::Bool,
+        | BinaryOp::GreaterEq
+        | BinaryOp::And
+        | BinaryOp::Or => Kind::Bool,
     }
 }
 
@@ -269,6 +271,7 @@ impl Kinds {
                     self.visit(body, condition);
                     self.visit_statements(body, repeated);
                 }
+                Statement::Break { .. } | Statement::Continue { .. } => {}
                 Statement::Return { value, .. } => {
                     let kind = value.as_ref().map_or(Kind::Any, |value| self.visit(body, value));
                     let joined = self.bodies[body].result.join(kind);

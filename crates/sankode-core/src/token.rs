@@ -20,6 +20,7 @@ pub enum TokenKind {
     Vidhana,    // विधान (impl)
     Yadi,       // यदि (if)
     Anyatha,    // अन्यथा (else)
+    AnyathaYadi, // अन्यथायदि (else if)
     Yavat,      // यावत् (while)
     Pratyeka,   // प्रत्येक (for each)
     Iti,        // इति (end / block close)
@@ -30,6 +31,9 @@ pub enum TokenKind {
     CalaRna,    // चलऋण (&mut)
     Satyam,     // सत्यम् (true)
     Mithya,     // मिथ्या (false)
+    Tatha,      // तथा (and)
+    Athava,     // अथवा (or)
+    Nahi,       // नहि (not)
 
     // Literals (मान)
     DevanagariInteger(i64, String), // e.g. १० -> 10, with raw Devanagari text
@@ -79,6 +83,7 @@ impl TokenKind {
             "विधान" => Some(TokenKind::Vidhana),
             "यदि" => Some(TokenKind::Yadi),
             "अन्यथा" => Some(TokenKind::Anyatha),
+            "अन्यथायदि" => Some(TokenKind::AnyathaYadi),
             "यावत्" => Some(TokenKind::Yavat),
             "प्रत्येक" => Some(TokenKind::Pratyeka),
             "इति" => Some(TokenKind::Iti),
@@ -89,6 +94,9 @@ impl TokenKind {
             "चलऋण" => Some(TokenKind::CalaRna),
             "सत्यम्" => Some(TokenKind::Satyam),
             "मिथ्या" => Some(TokenKind::Mithya),
+            "तथा" => Some(TokenKind::Tatha),
+            "अथवा" => Some(TokenKind::Athava),
+            "नहि" => Some(TokenKind::Nahi),
             _ => None,
         }
     }
@@ -107,6 +115,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Vidhana => write!(f, "विधान"),
             TokenKind::Yadi => write!(f, "यदि"),
             TokenKind::Anyatha => write!(f, "अन्यथा"),
+            TokenKind::AnyathaYadi => write!(f, "अन्यथायदि"),
             TokenKind::Yavat => write!(f, "यावत्"),
             TokenKind::Pratyeka => write!(f, "प्रत्येक"),
             TokenKind::Iti => write!(f, "इति"),
@@ -117,6 +126,9 @@ impl fmt::Display for TokenKind {
             TokenKind::CalaRna => write!(f, "चलऋण"),
             TokenKind::Satyam => write!(f, "सत्यम्"),
             TokenKind::Mithya => write!(f, "मिथ्या"),
+            TokenKind::Tatha => write!(f, "तथा"),
+            TokenKind::Athava => write!(f, "अथवा"),
+            TokenKind::Nahi => write!(f, "नहि"),
             TokenKind::DevanagariInteger(v, raw) => write!(f, "{}({})", raw, v),
             TokenKind::DevanagariFloat(v, raw) => write!(f, "{}({})", raw, v),
             TokenKind::StringLiteral(s) => write!(f, "\"{}\"", s),

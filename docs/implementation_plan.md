@@ -62,7 +62,7 @@ Sankode strictly excludes `{` and `}`:
 
 ## 3. The Minimal Keyword System (शब्दसङ्ग्रह)
 
-To maintain clarity and adhere to the principle of *lāghava* (minimality), Sankode defines exactly **20 core keywords**:
+To maintain clarity and adhere to the principle of *lāghava* (minimality), Sankode defines exactly **24 core keywords**:
 
 | Keyword | Transliteration | Role / Meaning | Equivalent in Rust / Python |
 |---|---|---|---|
@@ -75,6 +75,7 @@ To maintain clarity and adhere to the principle of *lāghava* (minimality), Sank
 | `गुण` | Guṇa | Trait / Interface contract | `trait` / `Protocol` |
 | `विधान` | Vidhāna | Implementation block | `impl` |
 | `यदि` | Yadi | Conditional branch | `if` |
+| `अन्यथायदि` | Anyathāyadi | Further conditional branch | `else if` / `elif` |
 | `अन्यथा` | Anyathā | Fallback branch | `else` |
 | `यावत्` | Yāvat | Loop with condition | `while` |
 | `प्रत्येक` | Pratyeka | Collection iteration loop | `for ... in` |
@@ -86,6 +87,9 @@ To maintain clarity and adhere to the principle of *lāghava* (minimality), Sank
 | `चलऋण` | Cala-Ṛṇa | Mutable reference / borrow | `&mut` |
 | `सत्यम्` | Satyam | Boolean literal: True | `true` |
 | `मिथ्या` | Mithyā | Boolean literal: False | `false` |
+| `तथा` | Tathā | Logical and | `&&` / `and` |
+| `अथवा` | Athavā | Logical or | `\|\|` / `or` |
+| `नहि` | Nahi | Logical not | `!` / `not` |
 
 ---
 

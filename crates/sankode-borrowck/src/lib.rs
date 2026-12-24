@@ -10,7 +10,7 @@
 //! - A value read from a सूची of unnamed element type has no known type. Such
 //!   values are not followed.
 
-use sankode_core::{Expr, ExprKind, FunctionDecl, Span, Statement, TopLevelItem};
+use sankode_core::{BinaryOp, Expr, ExprKind, FunctionDecl, Span, Statement, TopLevelItem};
 use sankode_semantics::{FuncSignature, Type, TypedProgram};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
@@ -70,7 +70,7 @@ type Loans = BTreeSet<Loan>;
 /// What may be true at one point of the program.
 #[derive(Clone, Default, PartialEq)]
 struct State {
-    /// After a return. Nothing here can run.
+    /// After a return, भङ्ग or अनुवृत्त. Nothing here can run.
     unreachable: bool,
     /// Variables that may have been moved, and where.
     moved: BTreeMap<VarId, Span>,
@@ -79,6 +79,10 @@ struct State {
 }
 
 impl State {
+    fn unreachable() -> State {
+        State { unreachable: true, ..State::default() }
+    }
+
     /// The state where two paths meet.
     fn join(self, other: State) -> State {
         if self.unreachable {
@@ -96,6 +100,15 @@ impl State {
         }
         joined
     }
+}
+
+/// A loop around the current statement.
+struct Loop {
+    /// How many scopes were open outside its body.
+    outer_scopes: usize,
+    /// What may be true where a भङ्ग leads, and where an अनुवृत्त leads.
+    after_break: State,
+    after_continue: State,
 }
 
 /// A function, or a method with the name of its structure.
@@ -130,6 +143,8 @@ struct Checker<'a> {
     /// scope for each open block.
     scopes: Vec<Vec<VarId>>,
     state: State,
+    /// The loops around the current statement, innermost last.
+    loops: Vec<Loop>,
     /// References in values that the current statement has made but not yet stored.
     temporaries: Vec<Loan>,
     /// Where each variable was last borrowed, for messages.
@@ -149,6 +164,7 @@ pub fn check_ownership(program: &TypedProgram) -> Check {
         variables: Vec::new(),
         scopes: vec![Vec::new()],
         state: State::default(),
+        loops: Vec::new(),
         temporaries: Vec::new(),
         borrowed_at: HashMap::new(),
         in_function: false,
@@ -241,6 +257,7 @@ impl<'a> Checker<'a> {
     fn check_function(&mut self, func: &FunctionDecl, signature: Option<&FuncSignature>) -> Check<Effects> {
         self.state = State::default();
         self.effects = Effects::default();
+        self.loops.clear();
         self.scopes.truncate(1);
         self.scopes.push(Vec::new());
         self.return_type = signature.map_or(Type::Unknown, |s| s.return_type.clone());
@@ -351,6 +368,11 @@ impl<'a> Checker<'a> {
         self.scopes.push(Vec::new());
         check(self)?;
         let ended = self.scopes.pop().expect("an open scope");
+        self.end_variables(&ended)
+    }
+
+    /// Forgets variables that end here. No other may still refer to them.
+    fn end_variables(&mut self, ended: &[VarId]) -> Check {
         if self.state.unreachable || ended.is_empty() {
             return Ok(());
         }
@@ -428,16 +450,34 @@ impl<'a> Checker<'a> {
                 let before = self.state.clone();
                 self.check_condition(condition)?;
                 let mut after = self.state.clone();
-                // Only a return leaves यावत् सत्यम्.
+                // The condition never ends यावत् सत्यम्.
                 after.unreachable = matches!(condition.kind, ExprKind::BoolLiteral(true));
+                self.loops.push(Loop {
+                    outer_scopes: self.scopes.len(),
+                    after_break: State::unreachable(),
+                    after_continue: State::unreachable(),
+                });
                 self.check_block(body)?;
-                let next = before.clone().join(std::mem::take(&mut self.state));
+                let ended = self.loops.pop().expect("the loop pushed above");
+                let next = before.clone().join(std::mem::take(&mut self.state)).join(ended.after_continue);
                 let settled = next == before;
-                self.state = if settled { after } else { next };
+                self.state = if settled { after.join(ended.after_break) } else { next };
                 if settled {
                     break;
                 }
             },
+            Statement::Break { .. } | Statement::Continue { .. } => {
+                let Some(outer_scopes) = self.loops.last().map(|around| around.outer_scopes) else { return Ok(()) };
+                let ended = self.scopes[outer_scopes..].concat();
+                self.end_variables(&ended)?;
+                let state = std::mem::replace(&mut self.state, State::unreachable());
+                let around = self.loops.last_mut().expect("checked above");
+                let target = match stmt {
+                    Statement::Break { .. } => &mut around.after_break,
+                    _ => &mut around.after_continue,
+                };
+                *target = std::mem::take(target).join(state);
+            }
             Statement::Return { value, span } => {
                 self.check_return(value.as_ref(), *span)?;
                 self.state.unreachable = true;
@@ -691,6 +731,13 @@ impl<'a> Checker<'a> {
             ExprKind::Borrow { is_mut, expr: inner } => self.borrow(inner, *is_mut, expr.span),
             ExprKind::Unary { expr: inner, .. } => {
                 self.look_at(inner)?;
+                Ok(Loans::new())
+            }
+            ExprKind::Binary { left, op: BinaryOp::And | BinaryOp::Or, right } => {
+                self.look_at(left)?;
+                let without_right = self.state.clone();
+                self.look_at(right)?;
+                self.state = without_right.join(std::mem::take(&mut self.state));
                 Ok(Loans::new())
             }
             ExprKind::Binary { left, right, .. } => {

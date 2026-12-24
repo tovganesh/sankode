@@ -212,3 +212,46 @@ fn an_untyped_element_is_not_a_mutable_reference() {
     let source = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nइति\nक्रिया मुख्य() -> रिक्त\nमान ग: सूची = [[१]]।\nपूरय(ग[०])।\nइति\n";
     assert_mismatch(check(source));
 }
+
+// --- Logic and leaving loops -------------------------------------------------
+
+#[test]
+fn logic_takes_and_gives_booleans() {
+    for condition in ["क > ० तथा क < १०", "क == १ अथवा सत्यम्", "नहि (क == १)", "नहि स[०]", "स[०] तथा सत्यम् अथवा स[१]"] {
+        let statements = format!("मान क = १।\nमान स: सूची = [सत्यम्]।\nमान फ: द्वैध = {}।\nयदि {}\nइति", condition, condition);
+        assert_eq!(check_main(&statements), Ok(()), "{}", condition);
+    }
+    for wrong in ["क तथा सत्यम्", "सत्यम् तथा क", "\"\" अथवा सत्यम्", "सत्यम् अथवा १.५", "नहि क", "नहि \"\""] {
+        let result = check_main(&format!("मान क = १।\nमुद्रय({})।", wrong));
+        assert!(matches!(result, Err(TypeError::Mismatch { .. })), "{}: {:?}", wrong, result);
+    }
+}
+
+#[test]
+fn endless_loop_with_a_break_may_end_without_returning() {
+    for body in [
+        "यावत् सत्यम्\nभङ्ग।\nइति",
+        "यावत् सत्यम्\nयदि क > ०\nभङ्ग।\nअन्यथा\nप्रति १।\nइति\nइति",
+        "यावत् सत्यम्\nयदि क > ०\nप्रति १।\nअन्यथा\nभङ्ग।\nइति\nइति",
+    ] {
+        assert_missing_return(check_integer_function(body), "फलम्");
+        assert_eq!(check_integer_function(&format!("{}\nप्रति २।", body)), Ok(()), "{}", body);
+    }
+}
+
+#[test]
+fn a_break_leaves_only_the_innermost_loop() {
+    for body in [
+        "यावत् सत्यम्\nयावत् क > ०\nभङ्ग।\nइति\nइति",
+        "यावत् सत्यम्\nयदि क > ०\nप्रति १।\nइति\nअनुवृत्त।\nइति",
+    ] {
+        assert_eq!(check_integer_function(body), Ok(()), "{}", body);
+    }
+}
+
+#[test]
+fn else_if_returns_only_if_every_branch_does() {
+    let chain = "यदि क > ५\nप्रति १।\nअन्यथायदि क > ०\nप्रति २।\n";
+    assert_missing_return(check_integer_function(&format!("{}इति", chain)), "फलम्");
+    assert_eq!(check_integer_function(&format!("{}अन्यथा\nप्रति ३।\nइति", chain)), Ok(()));
+}

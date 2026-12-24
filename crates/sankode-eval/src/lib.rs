@@ -140,6 +140,9 @@ impl Env {
 pub enum Flow {
     None,
     Return(Value),
+    /// After a भङ्ग or an अनुवृत्त, on the way out to the loop.
+    Break,
+    Continue,
 }
 
 /// How deeply calls may nest. Native programs use the same limit.
@@ -266,6 +269,18 @@ impl Interpreter {
         result
     }
 
+    /// Runs statements in a scope of their own, until one leaves the block.
+    fn execute_block(&mut self, body: &[Statement], env: &Rc<RefCell<Env>>) -> Result<Flow, RuntimeError> {
+        let block_env = Rc::new(RefCell::new(Env::with_parent(env.clone())));
+        for stmt in body {
+            match self.execute_statement(stmt, block_env.clone())? {
+                Flow::None => {}
+                left => return Ok(left),
+            }
+        }
+        Ok(Flow::None)
+    }
+
     fn execute_statement(
         &mut self,
         stmt: &Statement,
@@ -338,21 +353,13 @@ impl Interpreter {
                     _ => false,
                 };
 
-                let block_env = Rc::new(RefCell::new(Env::with_parent(env.clone())));
                 if is_truthy {
-                    for s in then_branch {
-                        if let Flow::Return(v) = self.execute_statement(s, block_env.clone())? {
-                            return Ok(Flow::Return(v));
-                        }
-                    }
-                } else if let Some(ref else_stmts) = else_branch {
-                    for s in else_stmts {
-                        if let Flow::Return(v) = self.execute_statement(s, block_env.clone())? {
-                            return Ok(Flow::Return(v));
-                        }
-                    }
+                    self.execute_block(then_branch, &env)
+                } else if let Some(else_stmts) = else_branch {
+                    self.execute_block(else_stmts, &env)
+                } else {
+                    Ok(Flow::None)
                 }
-                Ok(Flow::None)
             }
             Statement::While { condition, body, .. } => {
                 loop {
@@ -366,15 +373,16 @@ impl Interpreter {
                         break;
                     }
 
-                    let block_env = Rc::new(RefCell::new(Env::with_parent(env.clone())));
-                    for s in body {
-                        if let Flow::Return(v) = self.execute_statement(s, block_env.clone())? {
-                            return Ok(Flow::Return(v));
-                        }
+                    match self.execute_block(body, &env)? {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
                     }
                 }
                 Ok(Flow::None)
             }
+            Statement::Break { .. } => Ok(Flow::Break),
+            Statement::Continue { .. } => Ok(Flow::Continue),
             Statement::Return { value, .. } => {
                 let ret_val = if let Some(ref expr) = value {
                     self.eval_expr(expr, env)?
@@ -448,6 +456,12 @@ impl Interpreter {
             ExprKind::Borrow { expr, .. } => {
                 // In early tree-walk runtime, passes by value/reference identically
                 self.eval_expr(expr, env)
+            }
+            ExprKind::Binary { left, op: op @ (BinaryOp::And | BinaryOp::Or), right } => {
+                // The value of the left operand that decides the answer alone.
+                let decisive = *op == BinaryOp::Or;
+                let l = self.eval_boolean(left, env.clone())?;
+                Ok(Value::Bool(if l == decisive { l } else { self.eval_boolean(right, env)? }))
             }
             ExprKind::Binary { left, op, right } => {
                 let l = self.eval_expr(left, env.clone())?;
@@ -844,6 +858,13 @@ impl Interpreter {
         }
     }
 
+    fn eval_boolean(&mut self, expr: &Expr, env: Rc<RefCell<Env>>) -> Result<bool, RuntimeError> {
+        match self.eval_expr(expr, env)? {
+            Value::Bool(b) => Ok(b),
+            _ => Err(RuntimeError::TypeMismatch("अमान्या क्रिया".to_string())),
+        }
+    }
+
     fn eval_binary_op(&self, op: BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeError> {
         match (l, r) {
             (Value::Integer(a), Value::Integer(b)) => match op {
@@ -880,6 +901,7 @@ impl Interpreter {
                 BinaryOp::LessEq => Ok(Value::Bool(a <= b)),
                 BinaryOp::Greater => Ok(Value::Bool(a > b)),
                 BinaryOp::GreaterEq => Ok(Value::Bool(a >= b)),
+                BinaryOp::And | BinaryOp::Or => Err(RuntimeError::TypeMismatch("अमान्या क्रिया".to_string())),
             },
             (Value::Float(a), Value::Float(b)) => match op {
                 BinaryOp::Add => Ok(Value::Float(a + b)),
