@@ -1,6 +1,6 @@
 use clap::{Parser as ClapParser, Subcommand};
 use colored::Colorize;
-use sankode_borrowck::BorrowChecker;
+use sankode_borrowck::check_ownership;
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
 use sankode_parser::Parser;
@@ -211,14 +211,15 @@ fn load_and_verify(path: &PathBuf) -> sankode_core::Program {
         }
     };
 
-    let mut type_checker = TypeChecker::new();
-    if let Err(e) = type_checker.check_program(&program) {
-        eprintln!("{} {}", "प्रकारदोषः (Type error):".red().bold(), e);
-        std::process::exit(1);
-    }
+    let typed = match TypeChecker::new().check(&program) {
+        Ok(typed) => typed,
+        Err(e) => {
+            eprintln!("{} {}", "प्रकारदोषः (Type error):".red().bold(), e);
+            std::process::exit(1);
+        }
+    };
 
-    let mut borrow_checker = BorrowChecker::new();
-    if let Err(e) = borrow_checker.check_program(&program) {
+    if let Err(e) = check_ownership(&typed) {
         eprintln!("{} {}", "स्वामित्वदोषः (Borrow error):".red().bold(), e);
         std::process::exit(1);
     }

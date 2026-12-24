@@ -1,0 +1,298 @@
+//! Ownership rules, each tried on a small program. Every program must first
+//! pass the type checker, so that only the ownership checker can reject it.
+
+use sankode_borrowck::{check_ownership, BorrowError::*};
+use sankode_lexer::Lexer;
+use sankode_parser::Parser;
+use sankode_semantics::TypeChecker;
+
+const PRELUDE: &str = "संरचना पेटी\nसूचिका: सूची[पूर्ण६४]।\nनाम: सूत्र।\nइति\n\
+    विधान पेटी\n\
+    क्रिया आकारः(स्व) -> पूर्ण६४\nप्रति सूची_दैर्घ्यम्(स्व.सूचिका)।\nइति\n\
+    क्रिया अन्तः(ऋण स्व) -> ऋण सूची[पूर्ण६४]\nप्रति ऋण स्व.सूचिका।\nइति\n\
+    क्रिया योजय(चलऋण स्व, न: पूर्ण६४) -> रिक्त\nसूची_संयोजय(स्व.सूचिका, न)।\nइति\n\
+    क्रिया तुल्या(स्व, अन्या: ऋण पेटी) -> द्वैध\nप्रति स्व.नाम == अन्या.नाम।\nइति\n\
+    क्रिया मिश्रय(स्व, अन्या: चलऋण पेटी) -> रिक्त\nअन्या.नाम = स्व.नाम।\nइति\n\
+    इति\n\
+    क्रिया भक्ष(स: सूची[पूर्ण६४]) -> रिक्त\nमुद्रय(स)।\nइति\n\
+    क्रिया पश्य(स: ऋण सूची[पूर्ण६४]) -> रिक्त\nमुद्रय(स)।\nइति\n\
+    क्रिया पूरय(स: चलऋण सूची[पूर्ण६४]) -> रिक्त\nसूची_संयोजय(स, १)।\nइति\n\
+    क्रिया नवा() -> सूची[पूर्ण६४]\nप्रति [१, २]।\nइति\n\
+    क्रिया अङ्कः() -> पूर्ण६४\nप्रति ५।\nइति\n\
+    क्रिया अङ्कं_पश्य(न: पूर्ण६४) -> पूर्ण६४\nप्रति न।\nइति\n\
+    क्रिया तदेव(स: ऋण सूची[पूर्ण६४]) -> ऋण सूची[पूर्ण६४]\nप्रति स।\nइति\n";
+
+/// `Ok`, or the name of the ownership error and the variable it is about.
+fn check(source: &str) -> Result<(), (String, String)> {
+    let source = format!("{}{}", PRELUDE, source);
+    let tokens = Lexer::new(&source).tokenize().expect("lexer");
+    let program = Parser::new(tokens).parse_program().expect("parser");
+    let typed = TypeChecker::new().check(&program).unwrap_or_else(|e| panic!("type checker: {}\n{}", e, source));
+    check_ownership(&typed).map_err(|e| {
+        let kind = format!("{:?}", e).split(' ').next().unwrap().to_string();
+        match e {
+            UseAfterMove { name, .. }
+            | MoveInLoop { name, .. }
+            | MoveOutOfPart { name, .. }
+            | MoveWhileBorrowed { name, .. }
+            | AlreadyMutablyBorrowed { name, .. }
+            | MutateWhileBorrowed { name, .. }
+            | MutBorrowWhileImmutablyBorrowed { name, .. }
+            | BorrowWhileMutablyBorrowed { name, .. }
+            | BorrowMoved { name, .. }
+            | ReturnsLocalReference { name, .. }
+            | DoesNotLiveLongEnough { name, .. } => (kind, name),
+        }
+    })
+}
+
+fn check_main(statements: &str) -> Result<(), (String, String)> {
+    check(&format!("क्रिया मुख्य() -> रिक्त\n{}\nइति\n", statements))
+}
+
+fn rejected(kind: &str, name: &str) -> Result<(), (String, String)> {
+    Err((kind.to_string(), name.to_string()))
+}
+
+#[track_caller]
+fn accepts(statements: &str) {
+    assert_eq!(check_main(statements), Ok(()), "{}", statements);
+}
+
+#[track_caller]
+fn rejects(statements: &str, kind: &str, name: &str) {
+    assert_eq!(check_main(statements), rejected(kind, name), "{}", statements);
+}
+
+// --- Moves and control flow --------------------------------------------------
+
+#[test]
+fn moving_in_a_loop_is_rejected() {
+    rejects("मान स = [१]।\nयावत् अङ्कः() > ०\nभक्ष(स)।\nइति", "MoveInLoop", "स");
+    // Moved by an earlier pass, read by a later one.
+    rejects("मान स = [१]।\nयावत् अङ्कः() > ०\nमुद्रय(स)।\nभक्ष(स)।\nइति", "UseAfterMove", "स");
+    rejects("मान स = [१]।\nयावत् सूची_दैर्घ्यम्(स) > ०\nभक्ष(स)।\nइति", "UseAfterMove", "स");
+}
+
+#[test]
+fn moving_a_value_made_in_the_same_pass_is_accepted() {
+    accepts("यावत् अङ्कः() > ०\nमान स = [१]।\nभक्ष(स)।\nइति");
+    accepts("मान विकार्य स = [१]।\nयावत् अङ्कः() > ०\nभक्ष(स)।\nस = [२]।\nइति\nमुद्रय(स)।");
+    // The loop is left right after the move.
+    accepts("मान स = [१]।\nयावत् अङ्कः() > ०\nभक्ष(स)।\nप्रति।\nइति");
+}
+
+#[test]
+fn a_move_in_one_branch_counts_after_the_branches() {
+    rejects("मान स = [१]।\nयदि अङ्कः() > ०\nभक्ष(स)।\nइति\nमुद्रय(स)।", "UseAfterMove", "स");
+    rejects("मान स = [१]।\nयदि अङ्कः() > ०\nमुद्रय(१)।\nअन्यथा\nभक्ष(स)।\nइति\nमुद्रय(स)।", "UseAfterMove", "स");
+}
+
+#[test]
+fn branches_do_not_affect_each_other() {
+    accepts("मान स = [१]।\nयदि अङ्कः() > ०\nभक्ष(स)।\nअन्यथा\nभक्ष(स)।\nइति");
+    accepts("मान स = [१]।\nयदि अङ्कः() > ०\nभक्ष(स)।\nप्रति।\nइति\nमुद्रय(स)।");
+}
+
+#[test]
+fn a_moved_variable_can_be_given_a_new_value() {
+    accepts("मान विकार्य स = [१]।\nभक्ष(स)।\nस = [२]।\nभक्ष(स)।");
+}
+
+#[test]
+fn a_shadowing_variable_does_not_restore_the_outer_one() {
+    rejects("मान स = [१]।\nभक्ष(स)।\nयदि अङ्कः() > ०\nमान स = [२]।\nमुद्रय(स)।\nइति\nमुद्रय(स)।", "UseAfterMove", "स");
+}
+
+// --- Types decide what is copied ---------------------------------------------
+
+#[test]
+fn numbers_from_functions_fields_and_arithmetic_are_copied() {
+    accepts("मान न = अङ्कः()।\nअङ्कं_पश्य(न)।\nअङ्कं_पश्य(न)।");
+    accepts("मान न = अङ्कः() + १।\nमान म = न।\nमुद्रय(न, म)।");
+    accepts("मान स = [१, २]।\nमान न = स[०]।\nअङ्कं_पश्य(न)।\nअङ्कं_पश्य(न)।");
+}
+
+#[test]
+fn a_list_from_a_function_is_moved() {
+    rejects("मान स = नवा()।\nभक्ष(स)।\nभक्ष(स)।", "UseAfterMove", "स");
+}
+
+#[test]
+fn a_list_or_structure_cannot_be_moved_out_of_another_value() {
+    rejects("मान प = पेटी(सूचिका: [१], नाम: \"क\")।\nमान स = प.सूचिका।", "MoveOutOfPart", "प");
+    rejects("मान स = [[१], [२]]।\nभक्ष(स[०])।", "MoveOutOfPart", "स");
+    assert_eq!(check("क्रिया ल(प: ऋण पेटी) -> सूची[पूर्ण६४]\nप्रति प.सूचिका।\nइति\n"), rejected("MoveOutOfPart", "प"));
+    let method = "संरचना अ\nम: पूर्ण६४।\nइति\nविधान अ\nक्रिया स्वयम्(स्व) -> अ\nप्रति स्व।\nइति\nइति\n";
+    assert_eq!(check(method), rejected("MoveOutOfPart", "स्व"));
+}
+
+#[test]
+fn strings_and_numbers_are_copied_out_of_another_value() {
+    accepts("मान प = पेटी(सूचिका: [१], नाम: \"क\")।\nमान न = प.नाम।\nमान म = प.सूचिका[०]।\nमुद्रय(प, न, म)।");
+    accepts("मान श = [\"क\", \"ख\"]।\nमान प्र = श[०]।\nमुद्रय(श, प्र)।");
+}
+
+#[test]
+fn a_part_of_a_new_value_can_be_taken() {
+    accepts("मान स = [[१], [२]][०]।\nमुद्रय(स)।");
+}
+
+// --- Borrows -----------------------------------------------------------------
+
+#[test]
+fn moving_while_borrowed_is_rejected() {
+    rejects("मान स = [१]।\nमान र = ऋण स।\nभक्ष(स)।\nमुद्रय(र)।", "MoveWhileBorrowed", "स");
+    let two = "क्रिया द्वे(क: ऋण सूची[पूर्ण६४], ख: सूची[पूर्ण६४]) -> रिक्त\nमुद्रय(क, ख)।\nइति\n";
+    let main = "क्रिया मुख्य() -> रिक्त\nमान स = [१]।\nद्वे(ऋण स, स)।\nइति\n";
+    assert_eq!(check(&format!("{}{}", two, main)), rejected("MoveWhileBorrowed", "स"));
+}
+
+#[test]
+fn changing_while_borrowed_is_rejected() {
+    for change in ["स[०] = २।", "सूची_संयोजय(स, २)।", "स = [२]।"] {
+        rejects(&format!("मान विकार्य स = [१]।\nमान र = ऋण स।\n{}\nमुद्रय(र)।", change), "MutateWhileBorrowed", "स");
+    }
+    let make = "मान विकार्य प = पेटी(सूचिका: [१], नाम: \"क\")।\nमान र = ऋण प.सूचिका।\n";
+    rejects(&format!("{}सूची_संयोजय(प.सूचिका, २)।", make), "MutateWhileBorrowed", "प");
+    rejects(&format!("{}प.नाम = \"ख\"।", make), "MutateWhileBorrowed", "प");
+    rejects(&format!("{}प.योजय(२)।", make), "MutBorrowWhileImmutablyBorrowed", "प");
+}
+
+#[test]
+fn a_borrow_ends_with_the_block_of_its_variable() {
+    accepts("मान विकार्य स = [१]।\nयदि अङ्कः() > ०\nमान र = ऋण स।\nमुद्रय(र)।\nइति\nस[०] = २।\nपूरय(चलऋण स)।\nभक्ष(स)।");
+    accepts("मान विकार्य स = [१]।\nयावत् अङ्कः() > ०\nमान र = चलऋण स।\nपूरय(र)।\nइति\nमान ल = चलऋण स।\nपूरय(ल)।");
+}
+
+#[test]
+fn a_borrow_made_in_a_branch_counts_after_it() {
+    let start = "मान क = [१]।\nमान विकार्य स = [२]।\nमान विकार्य र = ऋण क।\nयदि अङ्कः() > ०\nर = ऋण स।\nइति\n";
+    rejects(&format!("{}स[०] = ३।\nमुद्रय(र)।", start), "MutateWhileBorrowed", "स");
+}
+
+#[test]
+fn a_borrow_ends_when_its_variable_is_given_another() {
+    accepts("मान क = [१]।\nमान विकार्य स = [२]।\nमान विकार्य र = ऋण स।\nर = ऋण क।\nस[०] = ३।\nमुद्रय(र)।");
+}
+
+#[test]
+fn a_borrow_from_a_later_pass_of_a_loop_is_seen() {
+    let program = "मान क = [१]।\nमान विकार्य स = [२]।\nमान विकार्य र = ऋण क।\n\
+                   यावत् अङ्कः() > ०\nस[०] = ३।\nर = ऋण स।\nइति";
+    rejects(program, "MutateWhileBorrowed", "स");
+}
+
+#[test]
+fn a_mutable_reference_can_be_lent_again() {
+    let source = "क्रिया द्विः(स: चलऋण सूची[पूर्ण६४]) -> रिक्त\nपूरय(स)।\nपूरय(चलऋण स)।\nपश्य(ऋण स)।\nस[०] = ३।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+    accepts("मान विकार्य स = [१]।\nमान र = चलऋण स।\nपूरय(र)।\nपूरय(र)।");
+    rejects("मान विकार्य स = [१]।\nमान विकार्य र = चलऋण स।\nमान ल = चलऋण र।\nर[०] = २।\nपूरय(ल)।", "MutateWhileBorrowed", "र");
+}
+
+#[test]
+fn a_reference_returned_by_a_function_keeps_its_argument_borrowed() {
+    rejects("मान विकार्य स = [१]।\nमान र = तदेव(ऋण स)।\nस[०] = २।\nमुद्रय(र)।", "MutateWhileBorrowed", "स");
+    let make = "मान विकार्य प = पेटी(सूचिका: [१], नाम: \"क\")।\n";
+    rejects(&format!("{}मान र = प.अन्तः()।\nप.योजय(२)।\nमुद्रय(र)।", make), "MutBorrowWhileImmutablyBorrowed", "प");
+    accepts(&format!("{}मान न = प.आकारः()।\nप.योजय(न)।", make));
+}
+
+#[test]
+fn a_reference_stored_in_a_list_keeps_its_value_borrowed() {
+    rejects("मान विकार्य स = [१]।\nमान ग = [ऋण स]।\nस[०] = २।\nमुद्रय(ग)।", "MutateWhileBorrowed", "स");
+    let store = "क्रिया निधेहि(ग: चलऋण सूची[ऋण सूची[पूर्ण६४]], स: ऋण सूची[पूर्ण६४]) -> रिक्त\nसूची_संयोजय(ग, स)।\nइति\n";
+    let main = "क्रिया मुख्य() -> रिक्त\nमान क = [१]।\nमान विकार्य स = [२]।\nमान विकार्य ग = [ऋण क]।\n\
+                निधेहि(चलऋण ग, ऋण स)।\nस[०] = ३।\nमुद्रय(ग)।\nइति\n";
+    assert_eq!(check(&format!("{}{}", store, main)), rejected("MutateWhileBorrowed", "स"));
+}
+
+#[test]
+fn an_argument_may_read_the_value_the_call_changes() {
+    accepts("मान विकार्य स = [१]।\nसूची_संयोजय(स, सूची_दैर्घ्यम्(स))।\nस[०] = स[०] + सूची_दैर्घ्यम्(स)।");
+    accepts("मान विकार्य प = पेटी(सूचिका: [१], नाम: \"क\")।\nप.योजय(प.आकारः())।\nमुद्रय(प.तुल्या(ऋण प))।");
+}
+
+#[test]
+fn a_method_cannot_also_get_its_own_value_as_mutable() {
+    rejects("मान विकार्य प = पेटी(सूचिका: [१], नाम: \"क\")।\nप.मिश्रय(चलऋण प)।", "BorrowWhileMutablyBorrowed", "प");
+}
+
+// --- References must not outlive their values --------------------------------
+
+#[test]
+fn returning_a_reference_to_a_local_is_rejected() {
+    for body in [
+        "मान स = [१]।\nप्रति ऋण स।",
+        "मान स = [१]।\nमान र = ऋण स।\nप्रति र।",
+        "मान स = [१]।\nप्रति तदेव(ऋण स)।",
+        "मान प = पेटी(सूचिका: [१], नाम: \"क\")।\nप्रति प.अन्तः()।",
+    ] {
+        let source = format!("क्रिया दुष्टा() -> ऋण सूची[पूर्ण६४]\n{}\nइति\n", body);
+        let name = if body.contains("पेटी") { "प" } else { "स" };
+        assert_eq!(check(&source), rejected("ReturnsLocalReference", name), "{}", body);
+    }
+    let owned = "क्रिया दुष्टा(स: सूची[पूर्ण६४]) -> ऋण सूची[पूर्ण६४]\nप्रति ऋण स।\nइति\n";
+    assert_eq!(check(owned), rejected("ReturnsLocalReference", "स"));
+    let temporary = "क्रिया दुष्टा() -> ऋण सूची[पूर्ण६४]\nप्रति ऋण [१]।\nइति\n";
+    assert_eq!(check(temporary).unwrap_err().0, "ReturnsLocalReference");
+}
+
+#[test]
+fn returning_a_reference_from_a_parameter_is_accepted() {
+    for source in [
+        "क्रिया साध्वी(स: ऋण सूची[पूर्ण६४]) -> ऋण सूची[पूर्ण६४]\nप्रति ऋण स।\nइति\n",
+        "क्रिया साध्वी(प: ऋण पेटी) -> ऋण सूची[पूर्ण६४]\nप्रति प.अन्तः()।\nइति\n",
+        "क्रिया साध्वी(स: चलऋण सूची[पूर्ण६४]) -> चलऋण सूची[पूर्ण६४]\nपूरय(स)।\nप्रति स।\nइति\n",
+        "संरचना अ\nस: सूची।\nइति\nविधान अ\nक्रिया साध्वी(स्व) -> ऋण सूची\nप्रति ऋण स्व.स।\nइति\nइति\n",
+    ] {
+        assert_eq!(check(source), Ok(()), "{}", source);
+    }
+}
+
+#[test]
+fn a_reference_cannot_leave_the_block_of_its_value() {
+    let program = "मान क = [१]।\nमान विकार्य र = ऋण क।\nयदि अङ्कः() > ०\nमान स = [२]।\nर = ऋण स।\nइति\nमुद्रय(र)।";
+    rejects(program, "DoesNotLiveLongEnough", "स");
+    let through_parameter = "क्रिया दुष्टा(ग: चलऋण सूची[ऋण सूची[पूर्ण६४]]) -> रिक्त\nमान स = [१]।\nसूची_संयोजय(ग, ऋण स)।\nइति\n";
+    assert_eq!(check(through_parameter), rejected("DoesNotLiveLongEnough", "स"));
+}
+
+// --- Top-level variables, which functions can use ----------------------------
+
+#[test]
+fn a_function_cannot_move_a_top_level_variable() {
+    let source = "मान स = [१]।\nक्रिया मुख्य() -> रिक्त\nभक्ष(स)।\nइति\n";
+    assert_eq!(check(source), rejected("MoveOutOfPart", "स"));
+}
+
+#[test]
+fn a_call_that_changes_a_borrowed_top_level_variable_is_rejected() {
+    let functions = "मान विकार्य स = [१]।\nक्रिया अन्तरा() -> रिक्त\nस[०] = २।\nइति\nक्रिया बाह्या() -> रिक्त\nअन्तरा()।\nइति\n";
+    let held = format!("{}क्रिया मुख्य() -> रिक्त\nमान र = ऋण स।\nबाह्या()।\nमुद्रय(र)।\nइति\n", functions);
+    assert_eq!(check(&held), rejected("MutateWhileBorrowed", "स"));
+    let free = format!("{}क्रिया मुख्य() -> रिक्त\nबाह्या()।\nमान र = ऋण स।\nमुद्रय(र)।\nइति\n", functions);
+    assert_eq!(check(&free), Ok(()));
+}
+
+#[test]
+fn a_function_cannot_use_a_top_level_variable_that_was_moved() {
+    let source = "मान स = [१]।\nभक्ष(स)।\nक्रिया मुख्य() -> रिक्त\nमुद्रय(स)।\nइति\n";
+    assert_eq!(check(source), rejected("UseAfterMove", "स"));
+}
+
+// --- Temporary values --------------------------------------------------------
+
+#[test]
+fn a_loop_condition_may_borrow_a_temporary_value() {
+    accepts("यावत् सूची_दैर्घ्यम्(तदेव([१])) > ०\nमुद्रय(१)।\nइति");
+    accepts("मान विकार्य स = [१]।\nयावत् सूची_दैर्घ्यम्(तदेव(ऋण स)) > ०\nस[०] = २।\nइति\nभक्ष(स)।");
+}
+
+#[test]
+fn a_borrowed_temporary_value_lasts_until_the_end_of_its_block() {
+    accepts("मान र = ऋण [१]।\nमुद्रय(र)।");
+    let program = "मान क = [१]।\nमान विकार्य र = ऋण क।\nयदि अङ्कः() > ०\nर = ऋण [२]।\nइति\nमुद्रय(र)।";
+    assert_eq!(check_main(program).unwrap_err().0, "DoesNotLiveLongEnough");
+}

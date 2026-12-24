@@ -175,3 +175,40 @@ fn a_wider_variable_still_does_not_fit_a_smaller_type() {
     let result = check_main("मान क = ५।\nमान ख: पूर्ण३२ = क।");
     assert!(matches!(result, Err(TypeError::Mismatch { .. })), "{:?}", result);
 }
+
+// --- References --------------------------------------------------------------
+
+fn assert_mismatch(result: Result<(), TypeError>) {
+    assert!(matches!(result, Err(TypeError::Mismatch { .. })), "{:?}", result);
+}
+
+#[test]
+fn a_borrowed_list_or_structure_is_not_an_owned_one() {
+    assert_mismatch(check_main("मान क = [१]।\nमान विकार्य त: सूची[पूर्ण६४] = ऋण क।"));
+    assert_mismatch(check(&format!("{}क्रिया मुख्य() -> रिक्त\nमान प = पेटी(सूचिका: [१])।\nमान ल: पेटी = ऋण प।\nइति\n", BOX)));
+    assert_eq!(check_main("मान क = १।\nमान ख: पूर्ण६४ = ऋण क।\nमान प = \"अ\"।\nमान फ: सूत्र = ऋण प।"), Ok(()));
+}
+
+#[test]
+fn a_list_of_unnamed_type_cannot_hold_references() {
+    for store in ["मान ग: सूची = [ऋण क]।", "मान विकार्य ग: सूची = []।\nसूची_संयोजय(ग, ऋण क)।", "मान विकार्य ग: सूची = [०]।\nग[०] = ऋण क।", "मान ग = सूची_सृज(२, ऋण क)।"] {
+        assert_mismatch(check_main(&format!("मान क = [१]।\n{}", store)));
+    }
+    assert_eq!(check_main("मान क = [१]।\nमान ग: सूची[ऋण सूची[पूर्ण६४]] = [ऋण क]।"), Ok(()));
+}
+
+#[test]
+fn borrowing_a_reference_gives_the_same_kind_of_reference() {
+    let source = "क्रिया पश्य(स: ऋण सूची) -> रिक्त\nमुद्रय(स)।\nइति\n\
+                  क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nसूची_संयोजय(स, १)।\nइति\n\
+                  क्रिया उभे(स: चलऋण सूची) -> रिक्त\nपूरय(चलऋण स)।\nपश्य(ऋण स)।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+    let shared = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nइति\nक्रिया दुष्टा(स: ऋण सूची) -> रिक्त\nपूरय(चलऋण स)।\nइति\n";
+    assert_immutable(check(shared), "स");
+}
+
+#[test]
+fn an_untyped_element_is_not_a_mutable_reference() {
+    let source = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nइति\nक्रिया मुख्य() -> रिक्त\nमान ग: सूची = [[१]]।\nपूरय(ग[०])।\nइति\n";
+    assert_mismatch(check(source));
+}

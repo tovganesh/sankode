@@ -68,20 +68,60 @@ pub struct TypeChecker {
     methods: HashMap<(String, String), FuncSignature>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_return_type: Type,
+    types: HashMap<*const Expr, Type>,
 }
 
-fn types_compatible(expected: &Type, actual: &Type) -> bool {
-    if expected == actual || expected == &Type::Unknown || actual == &Type::Unknown {
-        return true;
-    }
-    match (expected, actual) {
-        (Type::SoochiAny, Type::Soochi(_)) | (Type::Soochi(_), Type::SoochiAny) => true,
-        (Type::Reference(a), b) | (b, Type::Reference(a)) if a.as_ref() == b => true,
-        // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
-        (Type::Reference(a), Type::Reference(b)) | (Type::MutReference(a), Type::MutReference(b)) => {
-            types_compatible(a, b)
+/// Whether a value of type `ty` can contain a reference. A सूची of unnamed type
+/// never does, because the type checker keeps references out of it.
+fn holds_references(ty: &Type, structs: &HashMap<String, StructInfo>) -> bool {
+    fn visit<'a>(ty: &'a Type, structs: &'a HashMap<String, StructInfo>, seen: &mut HashSet<&'a str>) -> bool {
+        match ty {
+            Type::Reference(_) | Type::MutReference(_) => true,
+            Type::Soochi(element) => visit(element, structs, seen),
+            Type::Struct(name) => {
+                seen.insert(name)
+                    && structs.get(name).is_some_and(|info| info.fields.values().any(|field| visit(field, structs, seen)))
+            }
+            _ => false,
         }
-        _ => false,
+    }
+    visit(ty, structs, &mut HashSet::new())
+}
+
+/// A program that passed the type checker, with what the checker found out.
+pub struct TypedProgram<'a> {
+    pub program: &'a Program,
+    // Keyed by address: `program` stays borrowed, so its expressions cannot move.
+    types: HashMap<*const Expr, Type>,
+    functions: HashMap<String, FuncSignature>,
+    builtins: HashSet<String>,
+    structs: HashMap<String, StructInfo>,
+    methods: HashMap<(String, String), FuncSignature>,
+}
+
+impl TypedProgram<'_> {
+    pub fn type_of(&self, expr: &Expr) -> &Type {
+        self.types.get(&(expr as *const Expr)).unwrap_or(&Type::Unknown)
+    }
+
+    /// The signature of a function of the program, or `None` for a built-in.
+    pub fn function(&self, name: &str) -> Option<&FuncSignature> {
+        if self.builtins.contains(name) {
+            return None;
+        }
+        self.functions.get(name)
+    }
+
+    pub fn method(&self, structure: &str, name: &str) -> Option<&FuncSignature> {
+        self.methods.get(&(structure.to_string(), name.to_string()))
+    }
+
+    pub fn field(&self, structure: &str, name: &str) -> Option<&Type> {
+        self.structs.get(structure)?.fields.get(name)
+    }
+
+    pub fn holds_references(&self, ty: &Type) -> bool {
+        holds_references(ty, &self.structs)
     }
 }
 
@@ -314,7 +354,51 @@ impl TypeChecker {
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return_type: Type::Rikta,
+            types: HashMap::new(),
         }
+    }
+
+    /// Checks the program and returns it with its types, for later passes.
+    pub fn check(mut self, program: &Program) -> Result<TypedProgram<'_>, TypeError> {
+        self.check_program(program)?;
+        Ok(TypedProgram {
+            program,
+            types: self.types,
+            functions: self.functions,
+            builtins: self.builtins,
+            structs: self.structs,
+            methods: self.methods,
+        })
+    }
+
+    /// Whether a value of type `actual` may be used where `expected` is needed.
+    fn accepts(&self, expected: &Type, actual: &Type) -> bool {
+        if expected == actual {
+            return true;
+        }
+        match (expected, actual) {
+            (Type::Unknown, other) => !holds_references(other, &self.structs),
+            // Whether this value may be changed is not known.
+            (Type::MutReference(_), Type::Unknown) => false,
+            (_, Type::Unknown) => true,
+            (Type::SoochiAny, Type::Soochi(element)) => !holds_references(element, &self.structs),
+            (Type::Soochi(_), Type::SoochiAny) => true,
+            // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
+            (Type::Reference(a), Type::Reference(b)) | (Type::MutReference(a), Type::MutReference(b)) => {
+                self.accepts(a, b)
+            }
+            // The value is borrowed for this use.
+            (Type::Reference(a), b) => a.as_ref() == b,
+            // Only plain values and strings are copied out of a reference.
+            (a, Type::Reference(b)) => a == b.as_ref() && (a.is_copy() || *a == Type::Sutra),
+            _ => false,
+        }
+    }
+
+    /// Whether a built-in that only looks at its argument can take it.
+    fn builtin_accepts(&self, expected: &Type, actual: &Type) -> bool {
+        matches!((expected, actual), (Type::Unknown, _) | (Type::SoochiAny, Type::Soochi(_)))
+            || self.accepts(expected, actual)
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
@@ -560,6 +644,7 @@ impl TypeChecker {
             for el in elements {
                 self.expect_type(el, element)?;
             }
+            self.types.insert(expr, expected.clone());
             return Ok(expected.clone());
         }
         self.check_expr(expr)
@@ -568,7 +653,7 @@ impl TypeChecker {
     /// Checks `expr` and requires a type compatible with `expected`.
     fn expect_type(&mut self, expr: &Expr, expected: &Type) -> Result<Type, TypeError> {
         let found = self.check_expr_as(expr, expected)?;
-        if !types_compatible(expected, &found) {
+        if !self.accepts(expected, &found) {
             return Err(TypeError::Mismatch {
                 expected: expected.to_string(),
                 found: found.to_string(),
@@ -743,7 +828,7 @@ impl TypeChecker {
                     Type::Rikta
                 };
 
-                if self.current_return_type != val_ty && val_ty != Type::Unknown {
+                if !self.accepts(&self.current_return_type, &val_ty) {
                     return Err(TypeError::Mismatch {
                         expected: self.current_return_type.to_string(),
                         found: val_ty.to_string(),
@@ -775,7 +860,7 @@ impl TypeChecker {
                         Ok(())
                     }
                     Type::SoochiAny | Type::Unknown => {
-                        self.check_expr(value)?;
+                        self.expect_type(value, &Type::Unknown)?;
                         Ok(())
                     }
                     other => Err(TypeError::Mismatch {
@@ -793,6 +878,12 @@ impl TypeChecker {
     }
 
     pub fn check_expr(&mut self, expr: &Expr) -> Result<Type, TypeError> {
+        let ty = self.find_type(expr)?;
+        self.types.insert(expr, ty.clone());
+        Ok(ty)
+    }
+
+    fn find_type(&mut self, expr: &Expr) -> Result<Type, TypeError> {
         match &expr.kind {
             ExprKind::DevanagariInteger(_, _) => Ok(Type::Purna64),
             ExprKind::DevanagariFloat(_, _) => Ok(Type::Ansha64),
@@ -805,7 +896,7 @@ impl TypeChecker {
                     let first_ty = self.check_expr(&elements[0])?;
                     for el in &elements[1..] {
                         let el_ty = self.check_expr(el)?;
-                        if !types_compatible(&first_ty, &el_ty) {
+                        if !self.accepts(&first_ty, &el_ty) {
                             return Err(TypeError::Mismatch {
                                 expected: first_ty.to_string(),
                                 found: el_ty.to_string(),
@@ -877,10 +968,8 @@ impl TypeChecker {
                 let inner_ty = self.check_expr(inner)?;
                 if *is_mut {
                     self.require_mutable(inner)?;
-                    Ok(Type::MutReference(Box::new(inner_ty)))
-                } else {
-                    Ok(Type::Reference(Box::new(inner_ty)))
                 }
+                Ok(Type::borrowed(inner_ty, *is_mut))
             }
             ExprKind::Binary { left, op, right } => {
                 let mut l_ty = self.check_expr(left)?;
@@ -915,7 +1004,8 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
-                        if types_compatible(&l_ty, &r_ty) {
+                        let (l, r) = (referent(l_ty.clone()), referent(r_ty.clone()));
+                        if self.accepts(&l, &r) || self.accepts(&r, &l) {
                             Ok(Type::Dvaidha)
                         } else {
                             Err(TypeError::Mismatch {
@@ -969,16 +1059,24 @@ impl TypeChecker {
 
                 if callee == "सूची_संयोजय" {
                     self.require_mutable(&args[0])?;
+                    let element = match referent(self.check_expr(&args[0])?) {
+                        Type::Soochi(element) => *element,
+                        _ => Type::Unknown,
+                    };
+                    self.expect_type(&args[1], &element)?;
+                } else if callee == "सूची_सृज" {
+                    self.expect_type(&args[1], &Type::Unknown)?;
                 }
 
                 let is_builtin = self.builtins.contains(callee);
                 for (param_ty, arg_expr) in sig.params.iter().zip(args.iter()) {
-                    let mut arg_ty = self.check_expr_as(arg_expr, param_ty)?;
-                    if is_builtin {
-                        // Built-ins only look at their arguments, or append to a चलऋण list.
-                        arg_ty = referent(arg_ty);
-                    }
-                    if !types_compatible(param_ty, &arg_ty) {
+                    let arg_ty = self.check_expr_as(arg_expr, param_ty)?;
+                    let accepted = if is_builtin {
+                        self.builtin_accepts(param_ty, &referent(arg_ty.clone()))
+                    } else {
+                        self.accepts(param_ty, &arg_ty)
+                    };
+                    if !accepted {
                         return Err(TypeError::Mismatch {
                             expected: param_ty.to_string(),
                             found: arg_ty.to_string(),
@@ -1094,7 +1192,7 @@ impl TypeChecker {
 
                 for (param_ty, arg_expr) in sig.params[1..].iter().zip(args.iter()) {
                     let arg_ty = self.check_expr_as(arg_expr, param_ty)?;
-                    if param_ty != &arg_ty && arg_ty != Type::Unknown {
+                    if !self.accepts(param_ty, &arg_ty) {
                         return Err(TypeError::Mismatch {
                             expected: param_ty.to_string(),
                             found: arg_ty.to_string(),

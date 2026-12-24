@@ -4,7 +4,7 @@ mod html;
 
 use colored::Colorize;
 use html::STUDIO_HTML;
-use sankode_borrowck::BorrowChecker;
+use sankode_borrowck::check_ownership;
 use sankode_eval::Interpreter;
 use sankode_ime::Transliterator;
 use sankode_lexer::Lexer;
@@ -306,19 +306,20 @@ fn execute_code_for_studio(code: &str, mode: &str) -> RunResponse {
     let ast_debug = format!("{:#?}", program);
 
     if mode == "sankode" {
-        let mut type_checker = TypeChecker::new();
-        if let Err(e) = type_checker.check_program(&program) {
-            return RunResponse {
-                success: false,
-                output: String::new(),
-                error: Some(format!("प्रकारदोषः (Type error): {}", e)),
-                tokens: tokens_debug,
-                ast: ast_debug,
-            };
-        }
+        let typed = match TypeChecker::new().check(&program) {
+            Ok(typed) => typed,
+            Err(e) => {
+                return RunResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("प्रकारदोषः (Type error): {}", e)),
+                    tokens: tokens_debug,
+                    ast: ast_debug,
+                };
+            }
+        };
 
-        let mut borrow_checker = BorrowChecker::new();
-        if let Err(e) = borrow_checker.check_program(&program) {
+        if let Err(e) = check_ownership(&typed) {
             return RunResponse {
                 success: false,
                 output: String::new(),
@@ -381,16 +382,17 @@ fn check_code_for_studio(code: &str) -> CheckResponse {
         }
     };
 
-    let mut type_checker = TypeChecker::new();
-    if let Err(e) = type_checker.check_program(&program) {
-        return CheckResponse {
-            valid: false,
-            error: Some(format!("प्रकारदोषः: {}", e)),
-        };
-    }
+    let typed = match TypeChecker::new().check(&program) {
+        Ok(typed) => typed,
+        Err(e) => {
+            return CheckResponse {
+                valid: false,
+                error: Some(format!("प्रकारदोषः: {}", e)),
+            };
+        }
+    };
 
-    let mut borrow_checker = BorrowChecker::new();
-    if let Err(e) = borrow_checker.check_program(&program) {
+    if let Err(e) = check_ownership(&typed) {
         return CheckResponse {
             valid: false,
             error: Some(format!("स्वामित्वदोषः: {}", e)),
