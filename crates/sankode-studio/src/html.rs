@@ -364,7 +364,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
                 </label>
             </div>
 
-            <button class="btn btn-check" onclick="checkCode()" title="Verify static types and borrow safety">
+            <button class="btn btn-check" onclick="checkCode()" title="Check types and ownership">
                 <span>🛡️</span> सत्यापय
             </button>
 
@@ -372,7 +372,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
                 <span>⚡</span> सङ्स्कृ
             </button>
 
-            <button class="btn btn-primary" onclick="runSankode()" title="Compile, check safety and execute (Ctrl+Enter)">
+            <button class="btn btn-primary" onclick="runSankode()" title="Check types and ownership, then run (Ctrl+Enter)">
                 <span>▶</span> सङ्कोड
             </button>
         </div>
@@ -391,7 +391,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
             </div>
             <div class="status-bar">
                 <span id="cursor-pos">पङ्क्तिः: १ | स्तम्भः: १</span>
-                <span id="status-tag">सुरक्षा: अप्ररीक्षिता</span>
+                <span id="status-tag">परीक्षा: न कृता</span>
             </div>
         </section>
 
@@ -433,7 +433,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     मान परिणाम = फिबोनाची(१०)।
     मुद्रय("फिबोनाची(१०) = ", परिणाम)।
 इति`,
-            ownership: `॥ स्वामित्वम् एवं ऋणग्रहणम् - सङ्कोडस्य स्मृति-सुरक्षा ॥
+            ownership: `॥ स्वामित्वम् एवं ऋणग्रहणम् - सङ्कोडे प्रदर्शनम् ॥
 
 क्रिया मुख्य() -> रिक्त
     मान विकार्य मूलधन = १०००।
@@ -530,7 +530,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
                 editor.value = EXAMPLES[key];
                 document.getElementById('editor-filename').innerText = key === 'script' ? 'लिपिः.सङ्स्कृ' : 'कार्यक्रमम्.सङ्';
                 updateLineNumbers();
-                statusTag.innerText = "सुरक्षा: अप्ररीक्षिता";
+                statusTag.innerText = "परीक्षा: न कृता";
                 statusTag.style.color = "var(--text-muted)";
             }
         }
@@ -565,12 +565,12 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
                 if (data.success) {
                     consoleOutput.className = 'console-content success';
                     consoleOutput.innerText = data.output || "सफलतया निष्पादितम् (Executed successfully, no stdout)";
-                    statusTag.innerText = "सुरक्षा: निर्दोषः ✓";
+                    statusTag.innerText = "परीक्षा: निर्दोषः ✓";
                     statusTag.style.color = "var(--green)";
                 } else {
                     consoleOutput.className = 'console-content error';
                     consoleOutput.innerText = data.error || data.output || "दोषः जातः (Error occurred)";
-                    statusTag.innerText = "सुरक्षा: सदोषः ✗";
+                    statusTag.innerText = "परीक्षा: सदोषः ✗";
                     statusTag.style.color = "var(--red)";
                 }
 
@@ -586,7 +586,7 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
         async function checkCode() {
             const code = editor.value;
             consoleOutput.className = 'console-content';
-            consoleOutput.innerText = "परीक्ष्यते... (Checking types & borrow safety...)";
+            consoleOutput.innerText = "परीक्ष्यते... (Checking types & ownership...)";
 
             try {
                 const res = await fetch('/api/check', {
@@ -599,12 +599,12 @@ pub const STUDIO_HTML: &str = r#"<!DOCTYPE html>
                 if (data.valid) {
                     consoleOutput.className = 'console-content success';
                     consoleOutput.innerText = "✓ निर्दोषः सङ्केतः!\nप्रकारदोषः स्वामित्वदोषो वा न प्राप्तः। (Static types & borrow safety verified successfully!)";
-                    statusTag.innerText = "सुरक्षा: निर्दोषः ✓";
+                    statusTag.innerText = "परीक्षा: निर्दोषः ✓";
                     statusTag.style.color = "var(--green)";
                 } else {
                     consoleOutput.className = 'console-content error';
                     consoleOutput.innerText = data.error;
-                    statusTag.innerText = "सुरक्षा: सदोषः ✗";
+                    statusTag.innerText = "परीक्षा: सदोषः ✗";
                     statusTag.style.color = "var(--red)";
                 }
             } catch (e) {

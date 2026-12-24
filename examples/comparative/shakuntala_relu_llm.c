@@ -15,7 +15,7 @@
  *    decoding in C vs. native UTF-8 string semantics (`सूत्रम्`) in Sankode.
  * 3. Layer 1 linear projection, ReLU non-linear activation, Layer 2 projection,
  *    temperature-scaled softmax, and negative log-likelihood cross-entropy
- *    loss operate with 100% bit-exact parity across both languages.
+ *    loss follow the same steps in all versions.
  * 4. Multi-section file serialization (`===खण्ड===`) operates equivalently.
  *
  * Compilation:
@@ -467,7 +467,7 @@ int main() {
         printf("--------------------------------------------------------------------------------\n");
     }
 
-    printf("\n✓ Execution completed successfully with bit-exact parity.\n");
+    printf("\n✓ Execution completed successfully.\n");
 
     model_free(&model);
     return 0;

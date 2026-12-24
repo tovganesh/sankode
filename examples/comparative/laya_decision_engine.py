@@ -28,7 +28,7 @@ class RouteDecision:
 DEVANAGARI_CHARS = set("अआइईउऊऋएऐओऔकखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहािीुूृेैोौ्ंःँ०१२३४५६७८९")
 
 class Router:
-    """Sub-millisecond Unicode script router."""
+    """Unicode script router."""
     def __init__(self, default_model: str = "multilingual") -> None:
         self.default_model = default_model
 
@@ -91,11 +91,11 @@ class AnswerResult:
     probabilities: List[float]
 
 # =====================================================================
-# 3. Decision Engine: Single Forward Pass & Softmax Calibration
+# 3. Decision Engine: Keyword Matching & Softmax
 # =====================================================================
 
 class DecisionEngine:
-    """Non-autoregressive System 1 decision engine with calibrated probabilities."""
+    """Non-autoregressive System 1 decision engine that scores options by keyword matching."""
     def __init__(self, temperature: float = 0.8) -> None:
         self.temperature = temperature
 
@@ -141,7 +141,7 @@ class DecisionEngine:
 def main() -> None:
     print("॥ ============================================================================== ॥")
     print("॥ लयः - बहुभाषिक-प्रणाली-१ द्रुत-निर्णय-यन्त्रम् (Laya System 1 Decision Engine)   ॥")
-    print("॥ Sub-millisecond Script Routing & Single-Forward-Pass Calibrated Typed Decisions ॥")
+    print("॥ Script Routing & Typed Decisions by Keyword Matching                            ॥")
     print("॥ ============================================================================== ॥")
 
     router = Router()
@@ -241,9 +241,9 @@ def main() -> None:
     print()
     print("=" * 80)
     print("॥ उपसंहारः (Conclusion) ॥")
-    print("  १. मार्गकः देवनागरी-आङ्ग्ल-लिपि-भेदं सूक्ष्मतया अभिज्ञातवान् (< 1 ms)।")
-    print("  २. एक-वार-अग्रेषणेन (Single Forward Pass) सर्वे प्रश्नाः एकस्मिन् क्षणे एव समाहिताः।")
-    print("  ३. सम्भावना-समायोजनेन (Softmax + Brier Score) शून्य-विभ्रमेण उच्च-विश्वसनीयता प्राप्ता।")
+    print("  १. मार्गकः देवनागरी-आङ्ग्ल-लिपि-भेदं सूक्ष्मतया अभिज्ञातवान्।")
+    print("  २. सङ्केत-शब्द-मेलनेन (Keyword Matching) सर्वे प्रश्नाः समाहिताः।")
+    print("  ३. विकल्पानां सम्भावनाः (Softmax) गणिताः।")
     print("  ४. एषः लयः (Laya) सङ्कोडे सफलतया प्रतिष्ठितः! ॥")
 
 if __name__ == "__main__":

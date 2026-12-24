@@ -23,7 +23,7 @@ Architecture (बहुस्तरीय-प्रत्यक्षकम् -
    $P(c_{t+1} = v \mid c_t) = \frac{\exp((\text{logits}[v] - \max(\text{logits})) / T)}{\sum_j \exp((\text{logits}[j] - \max(\text{logits})) / T)}$
 6. Autoregressive Sampling:
    Character-by-character stochastic sampling using a 31-bit Linear Congruential
-   Generator (LCG), reproducing bit-exact tokens identical to Sankode and C.
+   Generator (LCG), reproducing the same tokens as Sankode and C.
 7. Model Persistence:
    Multi-section serialized weights in `examples/शाकुन्तल_ऋजु_प्रतिरूप.भार`.
 """
@@ -52,7 +52,7 @@ class LCG:
     standard parameters:
         seed = (seed * 1664525 + 1013904223) mod 2^31
 
-    This PRNG reproduces bit-exact sequences across Sankode, Python, and C.
+    This PRNG reproduces the same sequence across Sankode, Python, and C.
     """
 
     def __init__(self, seed: int = 987654321) -> None:
@@ -323,7 +323,7 @@ def main() -> None:
         print(f"  {generated}")
         print("-" * 80)
 
-    print("\n✓ Execution completed successfully with bit-exact parity.")
+    print("\n✓ Execution completed successfully.")
 
 
 if __name__ == "__main__":

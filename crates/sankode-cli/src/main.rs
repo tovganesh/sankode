@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[command(name = "sankode")]
 #[command(author = "tovganesh")]
 #[command(version = "0.1.0")]
-#[command(about = "सङ्कोड (Sankode) - Pure Devanagari Systems Programming Language", long_about = None)]
+#[command(about = "सङ्कोड (Sankode) - An experimental programming language with Devanagari syntax", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -21,22 +21,22 @@ struct Cli {
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
 
-    /// Run with native AOT compilation for maximum speed
+    /// Compile to a native binary and run it, instead of using the interpreter
     #[arg(long)]
     native: bool,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Execute a Sankode source file (.सङ् / .सङ्स्कृत्)
+    /// Run a Sankode source file (.सङ्) with the interpreter
     Run {
         #[arg(value_name = "FILE")]
         path: PathBuf,
-        /// Compile to native binary and execute directly for maximum speed
+        /// Compile to a native binary and run it, instead of using the interpreter
         #[arg(long)]
         native: bool,
     },
-    /// Compile a Sankode source file to an optimized native binary via C99 AOT compiler
+    /// Compile a Sankode source file to a native binary by generating C (needs a C compiler)
     Build {
         #[arg(value_name = "FILE")]
         path: PathBuf,
@@ -47,7 +47,7 @@ enum Commands {
         #[arg(long)]
         emit_c: bool,
     },
-    /// Verify types and borrow safety without executing
+    /// Check types and ownership without running
     Check {
         #[arg(value_name = "FILE")]
         path: PathBuf,
@@ -177,7 +177,7 @@ fn check_file(path: &PathBuf) {
     println!(
         "{} {}",
         "✓".green().bold(),
-        "निर्दोषः सङ्केतः (Type and borrow safety checks passed!)".green()
+        "निर्दोषः सङ्केतः (Type and ownership checks passed!)".green()
     );
 }
 
@@ -254,7 +254,7 @@ fn print_ast(path: &PathBuf) {
 fn run_repl() {
     println!("{}", "=========================================================".cyan());
     println!("{}", "  ॥ सङ्कोड सङ्वादकम् ॥ (Sankode REPL v०.१.०)".yellow().bold());
-    println!("{}", "  Sanskrit / Pure Devanagari Interactive Shell");
+    println!("{}", "  Interactive Shell");
     println!("{}", "  समाप्त्यर्थं 'विराम' अथवा Ctrl+C लिखन्तु।");
     println!("{}", "=========================================================".cyan());
 

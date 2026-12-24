@@ -11,13 +11,13 @@
 ॥    - पायथने (In Python): गार्बेज-कलेक्टर-आधारितम् (Runtime Garbage Collector).  ॥
 ॥      अज्ञात-काले विरामः (runtime pauses) भवति।                                 ॥
 ॥    - सङ्कोडे (In Sankode): कम्पाइल-काले एव स्वामित्व-नियमैः (Affine Ownership)  ॥
-॥      स्मृतिः पूर्णतः सुरक्षिता, शून्य-विराम-युक्ता च (Zero-GC, Move Semantics)।॥
+॥      मूल्यानां स्वामित्वं हस्तान्तरितं भवति (Move Semantics)।॥
 ॥                                                                                ॥
 ॥ २. ऋणं चलऋणम् च (Borrow Checking Invariant):                                  ॥
 ॥    - एकेन काले बहु-ऋणानि (Multiple immutable borrows 'ऋण') अनुमतितानि,       ॥
 ॥      अथवा एकमेव चलऋणम् (Exactly one exclusive mutable borrow 'चलऋण')।         ॥
 ॥                                                                                ॥
-॥ ३. शुद्ध-देवनागरी-वाक्यरचना (Pure Devanagari & Brace-Free Syntax):              ॥
+॥ ३. देवनागरी-वाक्यरचना (Devanagari & Brace-Free Syntax):                          ॥
 ॥    - दण्ड-विरामः '।' (Danda terminates statements, no semicolons ';').        ॥
 ॥    - बन्धनाभावः (Zero curly braces '{}'), 'इति' द्वारा खण्ड-समाप्तिः।          ॥
 ॥ ============================================================================== ॥

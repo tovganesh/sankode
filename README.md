@@ -64,7 +64,7 @@ It covers:
 
 ### Building from Source
 
-Ensure you have Rust installed (1.80+). Native compilation (`build` and `run --native`) also needs a C compiler: MSVC, GCC, or Clang. Only MSVC has been tested so far.
+Ensure you have Rust installed (1.88+). Native compilation (`build` and `run --native`) also needs a C compiler: MSVC, GCC, or Clang. Only MSVC has been tested so far.
 
 ```bash
 # Build the compiler and runtime
