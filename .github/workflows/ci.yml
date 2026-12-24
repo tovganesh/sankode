@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (MSVC)
+            # The native backend looks for Visual Studio 2022.
+            os: windows-2022
+          - name: Linux (GCC)
+            os: ubuntu-latest
+          - name: Linux (Clang)
+            os: ubuntu-latest
+            clang: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      # The backend tries gcc before clang, so make gcc mean clang here.
+      - name: Use Clang
+        if: matrix.clang
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(command -v clang)" "$RUNNER_TEMP/bin/gcc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Show tool versions
+        run: |
+          rustc --version
+          if [ "$RUNNER_OS" = Linux ]; then gcc --version; fi
+      - name: Build
+        run: cargo build --release --workspace --locked
+      # Without a C compiler the native tests are skipped, but this step fails.
+      - name: Compare examples in the interpreter and native code
+        run: bash scripts/check-examples.sh
+      - name: Tests
+        run: cargo test --release --workspace --locked
+      - name: Examples leave tracked files unchanged
+        run: git diff --exit-code

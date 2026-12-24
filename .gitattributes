@@ -1,0 +1,5 @@
+# The example programs compare and rewrite these files byte for byte, and the
+# C network example cannot read them with Windows line endings.
+*.भार text eol=lf
+*.पाठ text eol=lf
+*.sh text eol=lf

@@ -1,5 +1,7 @@
 # Sankode & Sanskript: Language Specification & Implementation Plan
-**A Pure Devanagari-Native Systems Programming Language, Memory-Safe Compiler, Scripting Runtime, and Bespoke IDE**
+**Original design plan**
+
+> **Note:** This document records the goals set at the start of the project, and not what exists today. Among others, the guaranteed memory safety, lifetimes, scope-based memory reclamation, Cranelift / LLVM backend, bytecode VM, and language server described here have not been implemented. For the present state, see the [README](../README.md) and the [technical report](../paper/sankode.pdf).
 
 ---
 

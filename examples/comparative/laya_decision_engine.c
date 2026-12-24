@@ -149,7 +149,7 @@ typedef struct {
 } AnswerResult;
 
 /* =====================================================================
- * 4. System 1 Decision Engine: Single Forward Pass & Calibration
+ * 4. System 1 Decision Engine: Keyword Matching & Softmax
  * ===================================================================== */
 
 AnswerResult predict_question(const Question* q, const char* text, double temperature) {
@@ -207,7 +207,7 @@ int main(void) {
 
     printf("॥ ============================================================================== ॥\n");
     printf("॥ लयः - बहुभाषिक-प्रणाली-१ द्रुत-निर्णय-यन्त्रम् (Laya System 1 Decision Engine)   ॥\n");
-    printf("॥ Sub-millisecond Script Routing & Single-Forward-Pass Calibrated Typed Decisions ॥\n");
+    printf("॥ Script Routing & Typed Decisions by Keyword Matching                            ॥\n");
     printf("॥ ============================================================================== ॥\n");
 
     /* 1. Choice: Department Intent */
@@ -389,9 +389,9 @@ int main(void) {
 
     printf("\n================================================================================\n");
     printf("॥ उपसंहारः (Conclusion) ॥\n");
-    printf("  १. मार्गकः देवनागरी-आङ्ग्ल-लिपि-भेदं सूक्ष्मतया अभिज्ञातवान् (< 1 ms)।\n");
-    printf("  २. एक-वार-अग्रेषणेन (Single Forward Pass) सर्वे प्रश्नाः एकस्मिन् क्षणे एव समाहिताः।\n");
-    printf("  ३. सम्भावना-समायोजनेन (Softmax + Brier Score) शून्य-विभ्रमेण उच्च-विश्वसनीयता प्राप्ता।\n");
+    printf("  १. मार्गकः देवनागरी-आङ्ग्ल-लिपि-भेदं सूक्ष्मतया अभिज्ञातवान्।\n");
+    printf("  २. सङ्केत-शब्द-मेलनेन (Keyword Matching) सर्वे प्रश्नाः समाहिताः।\n");
+    printf("  ३. विकल्पानां सम्भावनाः (Softmax) गणिताः।\n");
     printf("  ४. एषः लयः (Laya) सङ्कोडे सफलतया प्रतिष्ठितः! ॥\n");
 
     return 0;

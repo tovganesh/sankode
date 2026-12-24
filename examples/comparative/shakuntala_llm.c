@@ -413,7 +413,7 @@ int main(void) {
 
     printf("================================================================\n");
     printf("॥ सी-तन्त्रे अभिज्ञानशाकुन्तल-सम्पूर्ण-प्रतिरूपम् ॥\n");
-    printf("Kalidasa's Abhijnanasakuntalam LLM Pipeline (C Reference)\n");
+    printf("Kalidasa's Abhijnanasakuntalam Bigram Model (C Reference)\n");
     printf("================================================================\n");
 
     const char* corpus_file = "examples/अभिज्ञानशाकुन्तलम्_मूलम्.पाठ";

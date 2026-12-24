@@ -288,7 +288,7 @@ class LanguageModel:
 def main() -> None:
     print("================================================================")
     print("॥ पायथन-तन्त्रे अभिज्ञानशाकुन्तल-सम्पूर्ण-प्रतिरूपम् ॥")
-    print("Kalidasa's Abhijnanasakuntalam LLM Pipeline (Python Reference)")
+    print("Kalidasa's Abhijnanasakuntalam Bigram Model (Python Reference)")
     print("================================================================")
 
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
