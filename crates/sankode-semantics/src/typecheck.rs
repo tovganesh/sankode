@@ -152,8 +152,21 @@ fn always_returns(body: &[Statement]) -> bool {
         Statement::If { then_branch, else_branch: Some(else_branch), .. } => {
             always_returns(then_branch) && always_returns(else_branch)
         }
-        // The language has no way to leave this loop except a return.
-        Statement::While { condition, .. } => matches!(condition.kind, ExprKind::BoolLiteral(true)),
+        // Only a return or a भङ्ग leaves this loop.
+        Statement::While { condition, body, .. } => {
+            matches!(condition.kind, ExprKind::BoolLiteral(true)) && !has_break(body)
+        }
+        _ => false,
+    })
+}
+
+/// Whether a `भङ्ग` in these statements leaves the loop they are the body of.
+fn has_break(body: &[Statement]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Statement::Break { .. } => true,
+        Statement::If { then_branch, else_branch, .. } => {
+            has_break(then_branch) || else_branch.as_ref().is_some_and(|body| has_break(body))
+        }
         _ => false,
     })
 }
@@ -820,6 +833,7 @@ impl TypeChecker {
 
                 Ok(())
             }
+            Statement::Break { .. } | Statement::Continue { .. } => Ok(()),
             Statement::Return { value, span } => {
                 let val_ty = if let Some(expr) = value {
                     let expected = self.current_return_type.clone();
@@ -952,7 +966,7 @@ impl TypeChecker {
                         }
                     }
                     UnaryOp::Not => {
-                        if inner_ty == Type::Dvaidha {
+                        if inner_ty == Type::Dvaidha || inner_ty == Type::Unknown {
                             Ok(Type::Dvaidha)
                         } else {
                             Err(TypeError::Mismatch {
@@ -970,6 +984,19 @@ impl TypeChecker {
                     self.require_mutable(inner)?;
                 }
                 Ok(Type::borrowed(inner_ty, *is_mut))
+            }
+            ExprKind::Binary { left, op: BinaryOp::And | BinaryOp::Or, right } => {
+                for operand in [left, right] {
+                    let ty = self.check_expr(operand)?;
+                    if ty != Type::Dvaidha && ty != Type::Unknown {
+                        return Err(TypeError::Mismatch {
+                            expected: "द्वैध (Boolean)".to_string(),
+                            found: ty.to_string(),
+                            span: operand.span,
+                        });
+                    }
+                }
+                Ok(Type::Dvaidha)
             }
             ExprKind::Binary { left, op, right } => {
                 let mut l_ty = self.check_expr(left)?;
@@ -1029,6 +1056,7 @@ impl TypeChecker {
                             })
                         }
                     }
+                    BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
                 }
             }
             ExprKind::Call { callee, args } => {

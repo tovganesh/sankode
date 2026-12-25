@@ -51,6 +51,11 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `anyathayadi` | `अन्यथायदि` | Else-if branch |
 | `anyatha` | `अन्यथा` | Else branch |
 | `yavat` | `यावत्` | While loop |
+| `bhanga` | `भङ्ग` | Leave a loop (`break`) |
+| `anuvrtta` | `अनुवृत्त` | Next round of a loop (`continue`) |
+| `tatha` | `तथा` | Logical and |
+| `athava` | `अथवा` | Logical or |
+| `nahi` | `नहि` | Logical not |
 | `prati` | `प्रति` | Return statement |
 | `iti` | `इति` | Block terminator |
 | `mudraya` | `मुद्रय` | Standard print statement |
@@ -178,6 +183,8 @@ If a function does not return a value, its return type is `रिक्त`:
 इति
 ```
 
+The conditions are tried in order, and only the first branch that holds runs. There may be any number of `अन्यथायदि` branches, and one `इति` closes them all.
+
 ### 7.2 चक्रम् (Loops: `यावत्`)
 The `यावत्` construct loops as long as the condition evaluates to `सत्यम्`:
 ```sankode
@@ -188,6 +195,52 @@ The `यावत्` construct loops as long as the condition evaluates to `स
     सूचक = सूचक + १।
 इति
 ```
+
+`भङ्ग` leaves the innermost loop, and `अनुवृत्त` goes straight to its next round, starting with the condition:
+```sankode
+मान विकार्य अङ्क = ०।
+
+यावत् सत्यम्
+    अङ्क = अङ्क + १।
+    यदि अङ्क % २ == ०
+        अनुवृत्त।      ॥ समाः अङ्काः त्यज्यन्ते (skip even numbers) ॥
+    इति
+    यदि अङ्क > ७
+        भङ्ग।
+    इति
+    मुद्रय(अङ्क)।      ॥ १, ३, ५, ७ ॥
+इति
+```
+
+### 7.3 तर्क-क्रियाः (Logic: `तथा` / `अथवा` / `नहि`)
+
+| क्रिया (Operator) | अर्थः (Meaning) | सत्यम् यदा (True when) |
+|---|---|---|
+| `क तथा ख` | and | both are `सत्यम्` |
+| `क अथवा ख` | or | at least one is `सत्यम्` |
+| `नहि क` | not | `क` is `मिथ्या` |
+
+```sankode
+मान वयः = २५।
+मान सूचिका = [४, ८]।
+
+यदि वयः >= १८ तथा वयः < ६०
+    मुद्रय("कार्यक्षमः")।
+इति
+
+यदि नहि (वयः == २५ अथवा वयः == ३०)
+    मुद्रय("अन्यत् वयः")।
+इति
+
+॥ दक्षिणभागः आवश्यकः चेत् एव गण्यते ॥
+यदि सूची_दैर्घ्यम्(सूचिका) > २ तथा सूचिका[२] > ०
+    मुद्रय("तृतीयः अस्ति")।
+इति
+```
+
+- The operands must be `द्वैध` values. A number is not accepted: write `क != ०`.
+- The right side runs only when the left side does not already decide the answer. The last example therefore never reads past the end of the list.
+- `नहि` binds tightest, then `तथा`, then `अथवा`. All three bind looser than comparisons, so `नहि क == ख` means `नहि (क == ख)`.
 
 ---
 

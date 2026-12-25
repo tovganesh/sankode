@@ -90,6 +90,8 @@ pub enum Statement {
         span: Span,
     },
     /// यदि condition body [अन्यथा else_body] इति
+    ///
+    /// An अन्यथायदि is an `If` that is alone in the `else_branch` of the one before.
     If {
         condition: Expr,
         then_branch: Vec<Statement>,
@@ -105,6 +107,14 @@ pub enum Statement {
     /// प्रति expr।
     Return {
         value: Option<Expr>,
+        span: Span,
+    },
+    /// भङ्ग।
+    Break {
+        span: Span,
+    },
+    /// अनुवृत्त।
+    Continue {
         span: Span,
     },
     /// expr। (e.g. मुद्रय("नमस्ते")।)
@@ -174,10 +184,14 @@ pub enum BinaryOp {
     LessEq,   // <=
     Greater,  // >
     GreaterEq,// >=
+    /// तथा. The right operand runs only if the left one is true.
+    And,
+    /// अथवा. The right operand runs only if the left one is false.
+    Or,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg, // -
-    Not, // ! or न
+    Not, // नहि
 }

@@ -296,3 +296,60 @@ fn a_borrowed_temporary_value_lasts_until_the_end_of_its_block() {
     let program = "मान क = [१]।\nमान विकार्य र = ऋण क।\nयदि अङ्कः() > ०\nर = ऋण [२]।\nइति\nमुद्रय(र)।";
     assert_eq!(check_main(program).unwrap_err().0, "DoesNotLiveLongEnough");
 }
+
+// --- Leaving loops, and logic ------------------------------------------------
+
+#[test]
+fn a_move_before_a_break_happens_once() {
+    accepts("मान स = [१]।\nयावत् अङ्कः() > ०\nभक्ष(स)।\nभङ्ग।\nइति");
+    accepts("मान स = [१]।\nयावत् सत्यम्\nयदि अङ्कः() > ०\nभक्ष(स)।\nभङ्ग।\nइति\nमुद्रय(स)।\nइति");
+}
+
+#[test]
+fn a_move_before_a_break_is_seen_after_the_loop() {
+    rejects("मान स = [१]।\nयावत् सत्यम्\nयदि अङ्कः() > ०\nभक्ष(स)।\nभङ्ग।\nइति\nइति\nमुद्रय(स)।", "UseAfterMove", "स");
+    // Every way out of this loop gives it a new value first.
+    accepts("मान विकार्य स = [१]।\nयावत् सत्यम्\nभक्ष(स)।\nस = [२]।\nभङ्ग।\nइति\nमुद्रय(स)।");
+}
+
+#[test]
+fn a_move_before_a_continue_reaches_the_next_round() {
+    rejects("मान स = [१]।\nयावत् अङ्कः() > ०\nयदि अङ्कः() > १\nभक्ष(स)।\nअनुवृत्त।\nइति\nइति", "MoveInLoop", "स");
+    rejects("मान स = [१]।\nयावत् सूची_दैर्घ्यम्(स) > ०\nयदि अङ्कः() > १\nभक्ष(स)।\nअनुवृत्त।\nइति\nइति", "UseAfterMove", "स");
+    rejects("मान स = [१]।\nयावत् अङ्कः() > ०\nयदि अङ्कः() > १\nभक्ष(स)।\nअनुवृत्त।\nइति\nइति\nमुद्रय(स)।", "MoveInLoop", "स");
+}
+
+#[test]
+fn code_after_an_endless_loop_runs_only_through_a_break() {
+    accepts("मान स = [१]।\nभक्ष(स)।\nयावत् सत्यम्\nअनुवृत्त।\nइति\nमुद्रय(स)।");
+    rejects("मान स = [१]।\nभक्ष(स)।\nयावत् सत्यम्\nभङ्ग।\nइति\nमुद्रय(स)।", "UseAfterMove", "स");
+}
+
+#[test]
+fn a_borrow_taken_before_a_break_or_continue_lasts() {
+    let start = "मान विकार्य स = [१]।\nमान क = [२]।\nमान विकार्य र = ऋण क।\n";
+    let body = "यावत् अङ्कः() > ०\nयदि अङ्कः() > १\nर = ऋण स।\n";
+    rejects(&format!("{}{}भङ्ग।\nइति\nइति\nस[०] = ३।\nमुद्रय(र)।", start, body), "MutateWhileBorrowed", "स");
+    rejects(&format!("{}{}अनुवृत्त।\nइति\nस[०] = ३।\nइति\nमुद्रय(र)।", start, body), "MutateWhileBorrowed", "स");
+}
+
+#[test]
+fn leaving_a_loop_ends_the_variables_in_it() {
+    for word in ["भङ्ग", "अनुवृत्त"] {
+        let program = format!(
+            "मान क = [२]।\nमान विकार्य र = ऋण क।\nयावत् अङ्कः() > ०\nमान स = [१]।\nयदि अङ्कः() > १\nर = ऋण स।\n{}।\nइति\nइति\nमुद्रय(र)।",
+            word
+        );
+        rejects(&program, "DoesNotLiveLongEnough", "स");
+        // What only the loop's own variables borrow ends with them.
+        accepts(&format!("मान विकार्य क = [२]।\nयावत् अङ्कः() > ०\nमान विकार्य र = चलऋण क।\n{}।\nइति\nक[०] = ३।", word));
+    }
+}
+
+#[test]
+fn what_logic_moves_may_not_be_used_again() {
+    let first = "क्रिया प्रथमः(स: सूची[पूर्ण६४]) -> पूर्ण६४\nप्रति स[०]।\nइति\n";
+    let main = "मान स = [१]।\nमुद्रय(अङ्कः() > ० तथा प्रथमः(स) > ०)।\nमुद्रय(स)।";
+    assert_eq!(check(&format!("{}{}", first, main)), rejected("UseAfterMove", "स"));
+    accepts("मान स = [१]।\nयदि सूची_दैर्घ्यम्(स) > ० तथा स[०] > ०\nमुद्रय(स)।\nइति");
+}

@@ -71,6 +71,14 @@ impl Operand {
         }
     }
 
+    /// The value as a C `bool`, or a runtime error if it is not a boolean.
+    fn as_checked_bool(self) -> String {
+        match self.kind {
+            Kind::Bool => self.code,
+            _ => format!("snk_checked_bool({})", self.boxed()),
+        }
+    }
+
     /// A known number as a C `double`.
     fn as_double(self) -> String {
         match self.kind {
@@ -146,6 +154,9 @@ pub struct CodeGenerator {
     /// C names of the local variables in scope, innermost block last.
     /// Empty while generating top-level statements outside any block.
     scopes: Vec<Scope>,
+    /// For each loop around the current statement, how many scopes are open
+    /// outside its body.
+    loops: Vec<usize>,
     /// Temporaries to drop at the end of the current statement.
     temporaries: Vec<String>,
     /// C definitions of the texts written in the program.
@@ -263,6 +274,7 @@ impl CodeGenerator {
             struct_defs: HashMap::new(),
             globals: HashMap::new(),
             scopes: Vec::new(),
+            loops: Vec::new(),
             temporaries: Vec::new(),
             literals: String::new(),
             next_name: 0,
@@ -641,7 +653,10 @@ int main(int argc, char** argv) {{
             s.push_str(&self.gen_stmt(stmt, indent)?);
         }
         let scope = self.scopes.pop().expect("the scope pushed above");
-        if !matches!(body.last(), Some(Statement::Return { .. })) {
+        let leaves = |stmt: &Statement| {
+            matches!(stmt, Statement::Return { .. } | Statement::Break { .. } | Statement::Continue { .. })
+        };
+        if !body.last().is_some_and(leaves) {
             s.push_str(&drops(&scope.held, &"    ".repeat(indent)));
         }
         Ok(s)
@@ -719,9 +734,16 @@ int main(int argc, char** argv) {{
                     // The temporaries must be recomputed on every iteration.
                     format!("{}while (1) {{\n{}{}if (!{}) break;\n", pad, condition_pre, inner_pad, condition_c)
                 };
+                self.loops.push(self.scopes.len());
                 s.push_str(&self.gen_block(body, indent + 1)?);
+                self.loops.pop();
                 s.push_str(&format!("{}}}\n", pad));
                 s
+            }
+            Statement::Break { .. } | Statement::Continue { .. } => {
+                let outer_scopes = *self.loops.last().expect("the parser allows these only in a loop");
+                let word = if matches!(stmt, Statement::Break { .. }) { "break" } else { "continue" };
+                drops(&self.held_since(outer_scopes), &pad) + &format!("{}{};\n", pad, word)
             }
             Statement::Return { value, .. } => {
                 let kind = self.kinds.result(self.body);
@@ -730,7 +752,7 @@ int main(int argc, char** argv) {{
                     None => "snk_val_unit()".to_string(),
                 };
                 let mut held = std::mem::take(&mut self.temporaries);
-                held.extend(self.scopes.iter().rev().flat_map(|scope| scope.held.iter().cloned()));
+                held.extend(self.held_since(0));
                 let result = self.fresh_name("r");
                 format!(
                     "{}{} {} = {};\n{}{}snk_leave();\n{}return {};\n",
@@ -747,6 +769,11 @@ int main(int argc, char** argv) {{
         };
         let temporaries = std::mem::take(&mut self.temporaries);
         Ok(pre + &line + &drops(&temporaries, &pad))
+    }
+
+    /// C names of what the innermost scopes hold, leaving out the first `outer_scopes`.
+    fn held_since(&self, outer_scopes: usize) -> Vec<String> {
+        self.scopes[outer_scopes..].iter().rev().flat_map(|scope| scope.held.iter().cloned()).collect()
     }
 
     /// Generates a C condition, with its temporaries already dropped.
@@ -858,6 +885,9 @@ int main(int argc, char** argv) {{
                 };
                 Ok(Generated { code, held, kind })
             }
+            ExprKind::Binary { left, op: op @ (BinaryOp::And | BinaryOp::Or), right } => {
+                new_value(Kind::Bool, self.gen_logic(left, *op == BinaryOp::And, right, pre)?)
+            }
             ExprKind::Binary { left, op, right } => {
                 let mut operands = self.gen_operands(&[(&**left, Use::Look), (&**right, Use::Look)], pre)?;
                 let kind = binary_kind(op, operands[0].kind, operands[1].kind);
@@ -876,6 +906,7 @@ int main(int argc, char** argv) {{
                     BinaryOp::Greater => "snk_gt",
                     BinaryOp::LessEq => "snk_le",
                     BinaryOp::GreaterEq => "snk_ge",
+                    BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
                 };
                 let right_c = operands.remove(1).boxed();
                 from_runtime(kind, format!("{}({}, {})", function, operands.remove(0).boxed(), right_c))
@@ -1014,6 +1045,31 @@ int main(int argc, char** argv) {{
         }
     }
 
+    /// Generates `तथा` or `अथवा` as a C `bool`. The right operand, with all that
+    /// it needs, runs only if the left one does not decide the answer.
+    fn gen_logic(&mut self, left: &Expr, is_and: bool, right: &Expr, pre: &mut String) -> Result<String, CodegenError> {
+        let left_c = self.gen_use(left, Use::Look, pre)?.as_checked_bool();
+        let outer_temporaries = self.temporaries.len();
+        let pad = std::mem::take(&mut self.pad);
+        self.pad = format!("{}    ", pad);
+        let mut right_pre = String::new();
+        let right_c = self.gen_use(right, Use::Look, &mut right_pre)?.as_checked_bool();
+        let inner_pad = std::mem::replace(&mut self.pad, pad.clone());
+
+        // Without calls, `right_pre` only declares temporaries.
+        if right_pre.is_empty() || !contains_call(right) {
+            pre.push_str(&right_pre);
+            return Ok(format!("({} {} {})", left_c, if is_and { "&&" } else { "||" }, right_c));
+        }
+        let result = self.fresh_name("c");
+        let undecided = if is_and { result.clone() } else { format!("!{}", result) };
+        pre.push_str(&format!("{}bool {} = {};\n{}if ({}) {{\n{}", pad, result, left_c, pad, undecided, right_pre));
+        pre.push_str(&format!("{}{} = {};\n", inner_pad, result, right_c));
+        pre.push_str(&drops(&self.temporaries.split_off(outer_temporaries), &inner_pad));
+        pre.push_str(&format!("{}}}\n", pad));
+        Ok(result)
+    }
+
     /// Arguments as the C types that the called function takes.
     fn gen_arguments(&self, body: usize, args: Vec<Operand>) -> Vec<String> {
         let mut kinds = self.kinds.params(body).into_iter();
@@ -1058,6 +1114,7 @@ fn plain_binary(op: &BinaryOp, left: &Operand, right: &Operand) -> Option<String
         // MSVC rejects a division by a zero that it can see.
         (BinaryOp::Div, _) => call("snk_div_float"),
         (BinaryOp::Mod, _) => None,
+        (BinaryOp::And | BinaryOp::Or, _) => None,
     }
 }
 
@@ -1677,6 +1734,10 @@ static inline SnkValue snk_neg(SnkValue a) {
     if (a.type == SNK_INT) return snk_val_int(snk_neg_int(a.as.i));
     if (a.type == SNK_FLOAT) return snk_val_float(-a.as.f);
     snk_type_error("अमान्या एकपदीय-क्रिया");
+}
+static inline bool snk_checked_bool(SnkValue a) {
+    if (a.type != SNK_BOOL) snk_type_error(SNK_BAD_OPERANDS);
+    return a.as.b;
 }
 static inline SnkValue snk_not(SnkValue a) {
     if (a.type == SNK_BOOL) return snk_val_bool(!a.as.b);

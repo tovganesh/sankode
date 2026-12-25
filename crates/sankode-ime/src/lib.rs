@@ -133,6 +133,7 @@ impl Transliterator {
             "vidhana" | "vidhAna" => Some("विधान"),
             "yadi" => Some("यदि"),
             "anyatha" | "anyathA" => Some("अन्यथा"),
+            "anyathayadi" | "anyathAyadi" => Some("अन्यथायदि"),
             "yavat" | "yAvat" => Some("यावत्"),
             "pratyeka" => Some("प्रत्येक"),
             "iti" => Some("इति"),
@@ -141,6 +142,9 @@ impl Transliterator {
             "anuvrtta" => Some("अनुवृत्त"),
             "satyam" => Some("सत्यम्"),
             "mithya" | "mithyA" => Some("मिथ्या"),
+            "tatha" | "tathA" => Some("तथा"),
+            "athava" | "athavA" => Some("अथवा"),
+            "nahi" => Some("नहि"),
             "mudraya" => Some("मुद्रय"),
             "mukhya" => Some("मुख्य"),
             "rikta" => Some("रिक्त"),
@@ -325,6 +329,9 @@ mod tests {
         assert_eq!(Transliterator::to_devanagari("yadi"), "यदि");
         assert_eq!(Transliterator::to_devanagari("iti"), "इति");
         assert_eq!(Transliterator::to_devanagari("mukhya"), "मुख्य");
+        assert_eq!(Transliterator::to_devanagari("nahi yadi tatha athava"), "नहि यदि तथा अथवा");
+        assert_eq!(Transliterator::to_devanagari("tathA athavA"), "तथा अथवा");
+        assert_eq!(Transliterator::to_devanagari("anyathayadi anyathAyadi"), "अन्यथायदि अन्यथायदि");
     }
 
     #[test]

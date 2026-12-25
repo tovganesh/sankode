@@ -25,12 +25,11 @@ fn studio_starts_outside_the_source_folder_without_cargo() {
             .unwrap(),
     );
 
-    // Studio prints the address it is listening on.
-    let output = BufReader::new(studio.0.stdout.take().unwrap());
+    // Studio prints the address it is listening on, and then a little more, so
+    // its output must stay open until the end.
+    let mut output = BufReader::new(studio.0.stdout.take().unwrap()).lines();
     let address = output
-        .lines()
-        .map(|line| line.unwrap())
-        .find_map(|line| line.split_once("http://").map(|(_, rest)| rest.trim().to_string()))
+        .find_map(|line| line.unwrap().split_once("http://").map(|(_, rest)| rest.trim().to_string()))
         .expect("Studio should print its address");
 
     let mut client = TcpStream::connect(&address).unwrap();

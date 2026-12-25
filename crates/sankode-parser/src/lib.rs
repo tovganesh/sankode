@@ -18,6 +18,36 @@ pub enum ParseError {
     InvalidExpression(Span),
     #[error("वाक्यरचनायां गभीरतासीमोल्लङ्घनम् (Parser recursion limit exceeded) at {0}")]
     RecursionLimitExceeded(Span),
+    #[error("'{word}' यावत्-चक्रे एव प्रयुज्यते (allowed only inside a loop) at {span}")]
+    OutsideLoop { word: String, span: Span },
+}
+
+/// How tightly operators bind, loosest first. All group from the left.
+const OR: u8 = 1;
+const AND: u8 = 2;
+const NOT: u8 = 3;
+const EQUALITY: u8 = 4;
+const COMPARISON: u8 = 5;
+const SUM: u8 = 6;
+const PRODUCT: u8 = 7;
+
+fn binary_operator(token: &TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match token {
+        TokenKind::Athava => (BinaryOp::Or, OR),
+        TokenKind::Tatha => (BinaryOp::And, AND),
+        TokenKind::EqualEqual => (BinaryOp::Equal, EQUALITY),
+        TokenKind::NotEqual => (BinaryOp::NotEqual, EQUALITY),
+        TokenKind::Less => (BinaryOp::Less, COMPARISON),
+        TokenKind::LessEqual => (BinaryOp::LessEq, COMPARISON),
+        TokenKind::Greater => (BinaryOp::Greater, COMPARISON),
+        TokenKind::GreaterEqual => (BinaryOp::GreaterEq, COMPARISON),
+        TokenKind::Plus => (BinaryOp::Add, SUM),
+        TokenKind::Minus => (BinaryOp::Sub, SUM),
+        TokenKind::Star => (BinaryOp::Mul, PRODUCT),
+        TokenKind::Slash => (BinaryOp::Div, PRODUCT),
+        TokenKind::Percent => (BinaryOp::Mod, PRODUCT),
+        _ => return None,
+    })
 }
 
 pub struct Parser {
@@ -25,6 +55,8 @@ pub struct Parser {
     cursor: usize,
     pub recursion_depth: usize,
     pub max_recursion_depth: usize,
+    /// How many loops the current statement is in.
+    loop_depth: usize,
 }
 
 impl Parser {
@@ -34,6 +66,7 @@ impl Parser {
             cursor: 0,
             recursion_depth: 0,
             max_recursion_depth: 256,
+            loop_depth: 0,
         }
     }
 
@@ -391,16 +424,20 @@ impl Parser {
                 })
             }
 
-            // यदि condition ... [अन्यथा ...] इति
+            // यदि condition ... [अन्यथायदि condition ...]* [अन्यथा ...] इति
             TokenKind::Yadi => {
-                self.advance();
-                let condition = self.parse_expression()?;
-                let mut then_branch = Vec::new();
-                while !self.check(&TokenKind::Anyatha)
-                    && !self.check(&TokenKind::Iti)
-                    && !self.check(&TokenKind::Eof)
-                {
-                    then_branch.push(self.parse_statement()?);
+                let mut branches = Vec::new();
+                while self.check(&TokenKind::Yadi) || self.check(&TokenKind::AnyathaYadi) {
+                    let start = self.advance().span;
+                    let condition = self.parse_expression()?;
+                    let mut body = Vec::new();
+                    while !matches!(
+                        self.peek_kind(),
+                        TokenKind::AnyathaYadi | TokenKind::Anyatha | TokenKind::Iti | TokenKind::Eof
+                    ) {
+                        body.push(self.parse_statement()?);
+                    }
+                    branches.push((start, condition, body));
                 }
 
                 let mut else_branch = None;
@@ -412,13 +449,19 @@ impl Parser {
                     }
                     else_branch = Some(else_stmts);
                 }
-
                 let end_tok = self.consume(TokenKind::Iti, "इति")?;
+
+                // Each branch goes into the अन्यथा of the one before it.
+                let (start, condition, then_branch) = branches.remove(0);
+                for (start, condition, then_branch) in branches.into_iter().rev() {
+                    let span = start.merge(end_tok.span);
+                    else_branch = Some(vec![Statement::If { condition, then_branch, else_branch, span }]);
+                }
                 Ok(Statement::If {
                     condition,
                     then_branch,
                     else_branch,
-                    span: cur.span.merge(end_tok.span),
+                    span: start.merge(end_tok.span),
                 })
             }
 
@@ -427,9 +470,11 @@ impl Parser {
                 self.advance();
                 let condition = self.parse_expression()?;
                 let mut body = Vec::new();
+                self.loop_depth += 1;
                 while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
                     body.push(self.parse_statement()?);
                 }
+                self.loop_depth -= 1;
                 let end_tok = self.consume(TokenKind::Iti, "इति")?;
                 Ok(Statement::While {
                     condition,
@@ -450,6 +495,20 @@ impl Parser {
                 Ok(Statement::Return {
                     value,
                     span: cur.span.merge(danda.span),
+                })
+            }
+
+            // भङ्ग। or अनुवृत्त।
+            TokenKind::Bhanga | TokenKind::Anuvrtta => {
+                self.advance();
+                if self.loop_depth == 0 {
+                    return Err(ParseError::OutsideLoop { word: cur.kind.to_string(), span: cur.span });
+                }
+                let danda = self.consume(TokenKind::Danda, "। (Danda)")?;
+                let span = cur.span.merge(danda.span);
+                Ok(match cur.kind {
+                    TokenKind::Bhanga => Statement::Break { span },
+                    _ => Statement::Continue { span },
                 })
             }
 
@@ -506,25 +565,25 @@ impl Parser {
             return Err(ParseError::RecursionLimitExceeded(self.current().span));
         }
         self.recursion_depth += 1;
-        let res = self.parse_equality();
+        let res = self.parse_operators(OR);
         self.recursion_depth -= 1;
         res
     }
 
-    fn parse_equality(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_comparison()?;
+    /// Parses operands joined by operators that bind at least as tightly as `loosest`.
+    fn parse_operators(&mut self, loosest: u8) -> Result<Expr, ParseError> {
+        let mut expr = if loosest <= NOT && self.check(&TokenKind::Nahi) {
+            self.parse_not()?
+        } else {
+            self.parse_unary()?
+        };
 
-        while matches!(
-            self.peek_kind(),
-            TokenKind::EqualEqual | TokenKind::NotEqual
-        ) {
-            let op_tok = self.advance().clone();
-            let op = match op_tok.kind {
-                TokenKind::EqualEqual => BinaryOp::Equal,
-                TokenKind::NotEqual => BinaryOp::NotEqual,
-                _ => unreachable!(),
-            };
-            let right = self.parse_comparison()?;
+        while let Some((op, level)) = binary_operator(self.peek_kind()) {
+            if level < loosest {
+                break;
+            }
+            self.advance();
+            let right = self.parse_operators(level + 1)?;
             let span = expr.span.merge(right.span);
             expr = Expr {
                 kind: ExprKind::Binary {
@@ -539,88 +598,23 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_term()?;
-
-        while matches!(
-            self.peek_kind(),
-            TokenKind::Less | TokenKind::LessEqual | TokenKind::Greater | TokenKind::GreaterEqual
-        ) {
-            let op_tok = self.advance().clone();
-            let op = match op_tok.kind {
-                TokenKind::Less => BinaryOp::Less,
-                TokenKind::LessEqual => BinaryOp::LessEq,
-                TokenKind::Greater => BinaryOp::Greater,
-                TokenKind::GreaterEqual => BinaryOp::GreaterEq,
-                _ => unreachable!(),
-            };
-            let right = self.parse_term()?;
-            let span = expr.span.merge(right.span);
-            expr = Expr {
-                kind: ExprKind::Binary {
-                    left: Box::new(expr),
-                    op,
-                    right: Box::new(right),
-                },
-                span,
-            };
+    fn parse_not(&mut self) -> Result<Expr, ParseError> {
+        let not_span = self.advance().span;
+        if self.recursion_depth >= self.max_recursion_depth {
+            return Err(ParseError::RecursionLimitExceeded(not_span));
         }
-
-        Ok(expr)
-    }
-
-    fn parse_term(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_factor()?;
-
-        while matches!(self.peek_kind(), TokenKind::Plus | TokenKind::Minus) {
-            let op_tok = self.advance().clone();
-            let op = match op_tok.kind {
-                TokenKind::Plus => BinaryOp::Add,
-                TokenKind::Minus => BinaryOp::Sub,
-                _ => unreachable!(),
-            };
-            let right = self.parse_factor()?;
-            let span = expr.span.merge(right.span);
-            expr = Expr {
-                kind: ExprKind::Binary {
-                    left: Box::new(expr),
-                    op,
-                    right: Box::new(right),
-                },
-                span,
-            };
-        }
-
-        Ok(expr)
-    }
-
-    fn parse_factor(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_unary()?;
-
-        while matches!(
-            self.peek_kind(),
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent
-        ) {
-            let op_tok = self.advance().clone();
-            let op = match op_tok.kind {
-                TokenKind::Star => BinaryOp::Mul,
-                TokenKind::Slash => BinaryOp::Div,
-                TokenKind::Percent => BinaryOp::Mod,
-                _ => unreachable!(),
-            };
-            let right = self.parse_unary()?;
-            let span = expr.span.merge(right.span);
-            expr = Expr {
-                kind: ExprKind::Binary {
-                    left: Box::new(expr),
-                    op,
-                    right: Box::new(right),
-                },
-                span,
-            };
-        }
-
-        Ok(expr)
+        self.recursion_depth += 1;
+        let operand = self.parse_operators(NOT);
+        self.recursion_depth -= 1;
+        let operand = operand?;
+        let span = not_span.merge(operand.span);
+        Ok(Expr {
+            kind: ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(operand),
+            },
+            span,
+        })
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
