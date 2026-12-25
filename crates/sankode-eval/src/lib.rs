@@ -263,7 +263,7 @@ impl Interpreter {
                     self.enums.insert(declared.name.clone(), declared.clone());
                 }
                 TopLevelItem::Impl(imp) => {
-                    for method in &imp.methods {
+                    for method in imp.all_methods() {
                         self.methods.insert(
                             (imp.target.clone(), method.name.clone()),
                             method.clone(),
@@ -276,7 +276,7 @@ impl Interpreter {
                 TopLevelItem::Statement(stmt) => {
                     self.top_level_statements.push(stmt.clone());
                 }
-                TopLevelItem::Comment(_) => {}
+                TopLevelItem::Trait(_) | TopLevelItem::Comment(_) => {}
             }
         }
     }

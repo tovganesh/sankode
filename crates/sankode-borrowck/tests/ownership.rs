@@ -561,3 +561,61 @@ fn a_reference_inside_a_choice_is_followed() {
                   परीक्ष्य सम्भवः.अस्ति(र: ऋण सू)\nयदा अस्ति(र)\nक = र।\nयदा नास्ति\nइति\nसू = [२]।\nमुद्रय(क)।\nइति\n";
     assert_eq!(check(source), rejected("MutateWhileBorrowed", "सू"));
 }
+
+// --- गुण -----------------------------------------------------------------------
+
+const TRAIT: &str = "गुण पात्रम्\nक्रिया दृश्यम्(ऋण स्व) -> ऋण सूची[पूर्ण६४]।\nक्रिया रिक्तीकुरु(चलऋण स्व) -> रिक्त।\n\
+    क्रिया मूलम्(ऋण स्व) -> ऋण सूची[पूर्ण६४]\nप्रति स्व.दृश्यम्()।\nइति\nइति\n\
+    विधान पेटी: पात्रम्\nक्रिया दृश्यम्(ऋण स्व) -> ऋण सूची[पूर्ण६४]\nप्रति ऋण स्व.सूचिका।\nइति\n\
+    क्रिया रिक्तीकुरु(चलऋण स्व) -> रिक्त\nस्व.सूचिका = [०]।\nइति\nइति\n\
+    क्रिया गृहाण_पात्रम्(प: पात्रम्) -> रिक्त\nमुद्रय(प)।\nइति\n\
+    क्रिया पश्य_पात्रम्(प: ऋण पात्रम्) -> रिक्त\nमुद्रय(प)।\nइति\n";
+
+fn check_with_trait(statements: &str) -> Result<(), (String, String)> {
+    let made = "मान विकार्य पा: पात्रम् = पेटी(सूचिका: [१], नाम: \"अ\")।\nमान पे = पेटी(सूचिका: [१], नाम: \"अ\")।";
+    check(&format!("{}क्रिया मुख्य() -> रिक्त\n{}\n{}\nइति\n", TRAIT, made, statements))
+}
+
+#[test]
+fn values_of_a_trait_have_one_owner() {
+    assert_eq!(check_with_trait("पश्य_पात्रम्(ऋण पा)।\nपश्य_पात्रम्(पे)।\nगृहाण_पात्रम्(पा)।\nगृहाण_पात्रम्(पे)।"), Ok(()));
+    assert_eq!(check_with_trait("गृहाण_पात्रम्(पा)।\nपश्य_पात्रम्(ऋण पा)।"), rejected("BorrowMoved", "पा"));
+    assert_eq!(check_with_trait("गृहाण_पात्रम्(पे)।\nगृहाण_पात्रम्(पे)।"), rejected("UseAfterMove", "पे"));
+    assert_eq!(check_with_trait("मान प: पात्रम् = पे।\nगृहाण_पात्रम्(पे)।"), rejected("UseAfterMove", "पे"));
+}
+
+#[test]
+fn what_a_method_of_a_trait_returns_keeps_the_value_borrowed() {
+    for method in ["दृश्यम्", "मूलम्"] {
+        for name in ["पा", "पे"] {
+            let kept = check_with_trait(&format!("मान दृ = {}.{}()।\nगृहाण_पात्रम्({})।\nमुद्रय(दृ)।", name, method, name));
+            assert_eq!(kept, rejected("MoveWhileBorrowed", name), "{}", method);
+        }
+        let changed = check_with_trait(&format!("मान दृ = पा.{}()।\nपा.रिक्तीकुरु()।\nमुद्रय(दृ)।", method));
+        assert_eq!(changed, rejected("MutBorrowWhileImmutablyBorrowed", "पा"));
+    }
+}
+
+#[test]
+fn a_body_in_a_trait_follows_the_rules() {
+    let source = "गुण ग\nक्रिया अ(स्व) -> रिक्त\nमान स = [१]।\nभक्ष(स)।\nभक्ष(स)।\nइति\nइति\n";
+    assert_eq!(check(source), rejected("UseAfterMove", "स"));
+}
+
+#[test]
+fn a_call_through_a_trait_does_what_any_type_with_it_does() {
+    // Each method is reached through the trait, and inherited or not.
+    for (of_trait, of_type) in [("।", "क्रिया अ(स्व) -> रिक्त\nमुद्रय(शी)।\nइति\n"), ("\nमुद्रय(शी)।\nइति", "")] {
+        for call in ["पा.अ()।", "आह्वय(ऋण पा)।", "पेटी(सूचिका: [], नाम: \"\").अ()।"] {
+            let source = |moved: &str| {
+                format!(
+                    "मान शी = [१]।\nगुण ग\nक्रिया अ(स्व) -> रिक्त{}\nइति\nविधान पेटी: ग\n{}इति\nक्रिया आह्वय(प: ऋण ग) -> रिक्त\nप.अ()।\nइति\n\
+                     मान पा: ग = पेटी(सूचिका: [], नाम: \"\")।\n{}{}\n",
+                    of_trait, of_type, moved, call
+                )
+            };
+            assert_eq!(check(&source("")), Ok(()));
+            assert_eq!(check(&source("भक्ष(शी)।\n")), rejected("UseAfterMove", "शी"), "{} {}", of_trait, call);
+        }
+    }
+}

@@ -20,6 +20,8 @@ pub enum Type {
     Struct(String),
     /// If no choice has values (`is_plain`), it is copied and compared like a number.
     Enum { name: String, is_plain: bool },
+    /// A value of any type that has this trait. It never contains a reference.
+    Trait(String),
     Reference(Box<Type>),
     MutReference(Box<Type>),
     Soochi(Box<Type>),
@@ -49,6 +51,7 @@ impl Type {
             // Sutra, Struct, other enums, MutReference, and Soochi are non-Copy (affine move semantics)
             Type::Sutra
             | Type::Struct(_)
+            | Type::Trait(_)
             | Type::Enum { is_plain: false, .. }
             | Type::MutReference(_)
             | Type::Soochi(_)
@@ -107,10 +110,10 @@ impl Type {
         }
     }
 
-    /// The name of a structure or enum, also behind a reference.
+    /// The name of a structure, enum or trait, also behind a reference.
     pub fn declared_name(&self) -> Option<&str> {
         match self {
-            Type::Struct(name) | Type::Enum { name, .. } => Some(name),
+            Type::Struct(name) | Type::Enum { name, .. } | Type::Trait(name) => Some(name),
             Type::Reference(inner) | Type::MutReference(inner) => inner.declared_name(),
             _ => None,
         }
@@ -170,7 +173,7 @@ impl fmt::Display for Type {
             Type::Varna => write!(f, "वर्ण"),
             Type::Sutra => write!(f, "सूत्र"),
             Type::Rikta => write!(f, "रिक्त"),
-            Type::Struct(name) | Type::Enum { name, .. } => write!(f, "{}", name),
+            Type::Struct(name) | Type::Enum { name, .. } | Type::Trait(name) => write!(f, "{}", name),
             Type::Reference(inner) => write!(f, "ऋण {}", inner),
             Type::MutReference(inner) => write!(f, "चलऋण {}", inner),
             Type::Soochi(inner) => write!(f, "सूची[{}]", inner),

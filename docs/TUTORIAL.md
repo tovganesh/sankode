@@ -54,6 +54,7 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `yavat` | `यावत्` | While loop |
 | `pratyeka` | `प्रत्येक` | For-each loop |
 | `vikalpa` | `विकल्प` | Enum |
+| `guna` | `गुण` | Trait |
 | `parikshya` | `परीक्ष्य` | Match on an enum |
 | `yada` | `यदा` | Branch of a match |
 | `ayata` | `आयात` | Load a module |
@@ -413,13 +414,66 @@ A program can be divided into several files. Each file is a module, and its name
 
 - `आयात` lines come first in a file, before anything else.
 - Files can use the same names for different things. A module does not see the names of the program that loads it.
-- A module contains only declarations: functions, structures, enums, constants and `विधान`. It can have a `मुख्य`, which runs only when that file itself is run.
+- A module contains only declarations: functions, structures, enums, traits (`गुण`), constants and `विधान`. It can have a `मुख्य`, which runs only when that file itself is run.
 - A module can load other modules from the same folder, but two modules cannot load each other. A file that needs a module loads it itself, even if another module has already done so.
 - The name of a module cannot also be the name of a variable, constant, structure or enum in the file that loads it.
 - Mistakes in a module are shown with its file, such as `गणितम्.सङ्:3:5`.
 - `sankode` and `sanskript` find modules in the folder of the file they run, and their interactive sessions look in the current folder. Sankode Studio works with one text, and cannot load modules.
 
 [`मण्डल_प्रदर्शनम्.सङ्`](../examples/मण्डल_प्रदर्शनम्.सङ्) is a complete example.
+
+### 8.6 Traits (`गुण`)
+
+A `गुण` lists methods that different types can have. A method without a body ends with `।`, and every type writes it for itself. A method with a body is given to every type that does not write its own:
+
+```sankode
+गुण मापनीय
+    क्रिया क्षेत्रफलम्(ऋण स्व) -> अंश६४।
+
+    क्रिया दर्शय(ऋण स्व) -> रिक्त
+        मुद्रय("क्षेत्रफलम् = ", स्व.क्षेत्रफलम्())।
+    इति
+इति
+```
+
+A structure or enum gets the `गुण` with a `विधान` that names it after a colon:
+
+```sankode
+संरचना चतुरस्रम्
+    भुजः: अंश६४।
+इति
+
+विधान चतुरस्रम्: मापनीय
+    क्रिया क्षेत्रफलम्(ऋण स्व) -> अंश६४
+        प्रति स्व.भुजः * स्व.भुजः।
+    इति
+इति
+```
+
+The name of the `गुण` can then be used wherever a type is written, and stands for any type that has it. A list of it can hold values of different types:
+
+```sankode
+क्रिया सर्वं_दर्शय(आकृतयः: ऋण सूची[मापनीय]) -> रिक्त
+    प्रत्येक आ मध्ये आकृतयः
+        आ.दर्शय()।
+    इति
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान आकृतयः: सूची[मापनीय] = [चतुरस्रम्(भुजः: २.०), चतुरस्रम्(भुजः: ३.०)]।
+    सर्वं_दर्शय(ऋण आकृतयः)।
+इति
+```
+
+- The `विधान` of a `गुण` has every method that the `गुण` gives no body for, and no methods that the `गुण` lacks. Those go in a plain `विधान`. Parameter types and results must be the same as in the `गुण`.
+- Through a `गुण`, only its own methods can be used, and not the fields or other methods of the value. A body in the `गुण` follows the same rule.
+- The compiler must be told that a list is for a `गुण`: `मान स: सूची[मापनीय] = …`. A `सूची[चतुरस्रम्]` cannot be used as a `सूची[मापनीय]`, because other types could then be added to it.
+- Values of a `गुण` have one owner, even if the value is an enum that is otherwise copied, and cannot be compared with `==` or examined with `परीक्ष्य`.
+- A type gets each method only once, so two of its `विधान` cannot have methods with the same name.
+- A type that contains references (`ऋण`) cannot have a `गुण`, and neither can the built-in types.
+- A `गुण` of a module is used as `विधान चतुरस्रम्: गणितम्.मापनीय`. A type of a module gets its `गुण` in that module.
+
+[`गुण_प्रदर्शनम्.सङ्`](../examples/गुण_प्रदर्शनम्.सङ्) is a complete example.
 
 ---
 

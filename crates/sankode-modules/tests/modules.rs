@@ -291,3 +291,55 @@ fn a_session_remembers_its_modules_and_enums() {
     let items = loader.read("दिक्.उत्तरा।").unwrap().items;
     assert!(format!("{:?}", items).contains("Choice"), "{:?}", items);
 }
+
+const NAMED: &str = "स्थिर आदिः = \"नाम \"।
+गुण नामवान्
+क्रिया नाम(ऋण स्व) -> सूत्र।
+क्रिया पूर्णनाम(ऋण स्व) -> सूत्र
+मान ना = स्व.नाम()।
+प्रति सज्ज(आदिः + ना)।
+इति
+इति
+संरचना ट
+क: पूर्ण६४।
+इति
+विधान ट: नामवान्
+क्रिया नाम(ऋण स्व) -> सूत्र
+प्रति \"ट\"।
+इति
+इति
+क्रिया सज्ज(स: सूत्र) -> सूत्र
+प्रति \"<\" + स + \">\"।
+इति
+क्रिया दर्शय(अ: ऋण नामवान्) -> रिक्त
+मुद्रय(अ.पूर्णनाम())।
+इति
+";
+
+#[test]
+fn traits_of_a_module_can_be_used_and_given_to_other_types() {
+    let own = "क्रिया सज्ज(स: सूत्र) -> सूत्र\nप्रति \"न\"।\nइति\nसंरचना ठ\nक: पूर्ण६४।\nइति\nविधान ठ: गणितम्.नामवान्\nक्रिया नाम(ऋण स्व) -> सूत्र\nप्रति \"ठ\"।\nइति\nइति";
+    let body = "मान स: सूची[गणितम्.नामवान्] = [ठ(क: १), गणितम्.ट(क: २)]।\nप्रत्येक अ मध्ये स\nगणितम्.दर्शय(अ)।\nइति\nमुद्रय(स[०].पूर्णनाम())।";
+    let main = main_with(&format!("आयात गणितम्।\n{}", own), body);
+    // The body comes with the names of its own file.
+    assert_eq!(run(&[("गणितम्", NAMED), ("मुख्यम्", &main)]), Ok("<नाम ठ>\n<नाम ट>\n<नाम ठ>".to_string()));
+    // Also when the other type is in a module.
+    let other = format!("आयात गणितम्।\n{}\nक्रिया नवम्() -> ठ\nप्रति ठ(क: १)।\nइति\n", own);
+    let main = main_with("आयात गणितम्।\nआयात अन्यत्।", "गणितम्.दर्शय(ऋण अन्यत्.नवम्())।\nमुद्रय(अन्यत्.नवम्().पूर्णनाम())।");
+    assert_eq!(run(&[("गणितम्", NAMED), ("अन्यत्", &other), ("मुख्यम्", &main)]), Ok("<नाम ठ>\n<नाम ठ>".to_string()));
+    let hidden = main_with("आयात गणितम्।\nसंरचना ठ\nक: पूर्ण६४।\nइति\nविधान ठ: नामवान्\nइति", "");
+    assert_fails(run(&[("गणितम्", NAMED), ("मुख्यम्", &hidden)]), &["नामवान्"]);
+}
+
+#[test]
+fn a_session_remembers_its_traits() {
+    let folder = Folder::with(&[("गणितम्", NAMED)]);
+    let mut loader = Loader::new(&folder.0);
+    loader.read("आयात गणितम्।").unwrap();
+    loader.read("गुण ग क्रिया अ(स्व) इति इति").unwrap();
+    for (name, inherited) in [("ग", "अ"), ("गणितम्.नामवान्", "पूर्णनाम")] {
+        let items = loader.read(&format!("विधान ठ: {} इति", name)).unwrap().items;
+        let [sankode_core::TopLevelItem::Impl(block)] = &items[..] else { panic!("{:?}", items) };
+        assert_eq!(block.inherited[0].name, inherited);
+    }
+}

@@ -55,6 +55,7 @@ It covers:
 - **Data Types & Variables**: `पूर्ण६४`, `अंश६४`, `सूत्र`, `द्वैध`, `रिक्त`, immutable `मान` vs mutable `विकार्य`, and `स्थिर` constants.
 - **Functions & Control Flow**: `क्रिया`, `प्रति`, `यदि` / `अन्यथायदि` / `अन्यथा`, `यावत्` and `प्रत्येक` loops with `भङ्ग` and `अनुवृत्त`, and the logical operators `तथा`, `अथवा`, and `नहि`.
 - **Structures, Enums & Methods**: `संरचना`, `विधान`, `स्व`, `चलऋण स्व`, and `विकल्प` enums whose choices can have values, with `परीक्ष्य` / `यदा` to tell them apart.
+- **Traits**: `गुण` lists methods, some with a default body, that different types can have. `विधान वृत्तम्: मापनीय` gives one to a type, and a `सूची[मापनीय]` holds values of any type that has it.
 - **Modules**: `आयात गणितम्।` loads `गणितम्.सङ्` from the same folder, and its names are used as `गणितम्.वर्गः(५)`.
 - **Ownership**: Rust-inspired move semantics, immutable borrowing (`ऋण`), and mutable borrowing (`चलऋण`).
 - **Dual Runtime & Studio**: Compiled `sankode`, dynamic `sanskript` REPL, and web `sankode-studio`.
@@ -139,7 +140,7 @@ Measured in one run on an Intel Core i9-13900H running Windows 11, with MSVC 19.
 
 - **The ownership checker has gaps.** Values read from a `सूची` whose element type is not known are not followed, so a list inside such a list can have two owners. `सूची_सृज` with a list or structure as the initial value repeats the same one, and does not copy it. The checker also rejects some valid programs, because a borrow lasts until the end of the block of its variable, and borrowing one field borrows the whole structure.
 - **Memory is freed by reference counting,** in the interpreter and in native code, and not by the ownership checker. A list made to contain itself, which is possible through an untyped `सूची`, is never freed.
-- **The language is incomplete.** `गुण` is reserved but not implemented. Modules are found only in the folder of the program, everything in them is visible, and Sankode Studio cannot load them. A constant (`स्थिर`) cannot be a list, a structure or a choice of an enum. Enums whose choices have values cannot be compared with `==`.
+- **The language is incomplete.** A `गुण` cannot be given to a built-in type, to a type of another module, or to a type that contains references. Modules are found only in the folder of the program, everything in them is visible, and Sankode Studio cannot load them. A constant (`स्थिर`) cannot be a list, a structure or a choice of an enum. Enums whose choices have values cannot be compared with `==`.
 - **Calls can nest at most 10,000 deep.** Going deeper stops the program with an error, in the interpreter and in native code.
 - **The smaller integer types have no arithmetic.** Types such as `पूर्ण३२` and `अपू८` accept literals that fit, and can be stored, passed, and compared, but not added or converted.
 

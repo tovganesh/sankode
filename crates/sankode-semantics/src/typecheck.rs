@@ -1,7 +1,7 @@
 use crate::types::Type;
 use sankode_core::{
-    BinaryOp, Branch, ConstantDecl, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem,
-    TypeAnnotation, UnaryOp,
+    BinaryOp, Branch, ConstantDecl, Expr, ExprKind, FunctionDecl, ImplBlock, Program, Repeated, Span, Statement, TopLevelItem,
+    TraitDecl, TypeAnnotation, UnaryOp,
 };
 use sankode_eval::{constant_values, ConstantError, Value};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,14 @@ pub enum TypeError {
     UndefinedChoice { enum_name: String, choice: String, span: Span },
     #[error("शाखाभावः (Missing branch): '{enum_name}' इत्यस्य {missing}, अन्यथा वा अपेक्षितम् (add these choices or an अन्यथा) at {span}")]
     MissingBranch { enum_name: String, missing: String, span: Span },
+    #[error("विधयः अनुपस्थिताः (Missing methods): '{target}' इत्यस्मिन् '{of}' गुणस्य {missing} अपेक्षितम् (add these methods) at {span}")]
+    MissingMethods { target: String, of: String, missing: String, span: Span },
+    #[error("विधिः '{method}' गुणे '{of}' नास्ति (The trait has no such method, write it in a विधान without the trait) at {span}")]
+    NotInTrait { method: String, of: String, span: Span },
+    #[error("विधिः '{method}' '{target}' इत्यस्य द्विः दत्ता (The type gets this method twice) at {span}")]
+    MethodTwice { target: String, method: String, span: Span },
+    #[error("'{target}' ऋणं धारयति, अतः गुणः न शक्यते (A type that contains references cannot have a trait) at {span}")]
+    TraitWithReferences { target: String, span: Span },
     #[error("{0}")]
     Constant(#[from] ConstantError),
 }
@@ -76,11 +84,12 @@ fn choice_fields<'e>(enums: &'e Enums, enum_name: &str, choice: &str) -> Option<
     enums.get(enum_name)?.choices.iter().find(|(name, _)| name == choice).map(|(_, fields)| &fields[..])
 }
 
-/// The type an annotation stands for, with the enums among the names found.
-fn annotated_type(ann: &TypeAnnotation, enums: &Enums) -> Type {
-    fn resolve(ty: Type, enums: &Enums) -> Type {
-        let inside = |inner: Box<Type>| Box::new(resolve(*inner, enums));
+/// The type an annotation stands for, with the enums and traits among the names found.
+fn annotated_type(ann: &TypeAnnotation, enums: &Enums, traits: &HashSet<String>) -> Type {
+    fn resolve(ty: Type, enums: &Enums, traits: &HashSet<String>) -> Type {
+        let inside = |inner: Box<Type>| Box::new(resolve(*inner, enums, traits));
         match ty {
+            Type::Struct(name) if traits.contains(&name) => Type::Trait(name),
             Type::Struct(name) => match enums.get(&name) {
                 Some(info) => Type::Enum { name, is_plain: info.is_plain },
                 None => Type::Struct(name),
@@ -91,7 +100,7 @@ fn annotated_type(ann: &TypeAnnotation, enums: &Enums) -> Type {
             other => other,
         }
     }
-    resolve(Type::from_annotation(ann), enums)
+    resolve(Type::from_annotation(ann), enums, traits)
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +115,9 @@ pub struct TypeChecker {
     builtins: HashSet<String>,
     structs: HashMap<String, StructInfo>,
     enums: Enums,
+    traits: HashSet<String>,
+    /// Each type with a trait it has.
+    has_trait: HashSet<(String, String)>,
     methods: HashMap<(String, String), FuncSignature>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_return_type: Type,
@@ -150,6 +162,7 @@ pub struct TypedProgram<'a> {
     builtins: HashSet<String>,
     structs: HashMap<String, StructInfo>,
     enums: Enums,
+    traits: HashSet<String>,
     methods: HashMap<(String, String), FuncSignature>,
 }
 
@@ -184,8 +197,18 @@ impl TypedProgram<'_> {
     }
 
     pub fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
-        annotated_type(ann, &self.enums)
+        annotated_type(ann, &self.enums, &self.traits)
     }
+}
+
+/// A method of `owner` as its callers see it. स्व and ऋण स्व are the same to them.
+fn promise(signature: &FuncSignature, name: &str, owner: &str) -> String {
+    let params = signature.params.iter().enumerate().map(|(i, ty)| match ty {
+        Type::MutReference(_) if i == 0 && ty.declared_name() == Some(owner) => "चलऋण स्व".to_string(),
+        _ if i == 0 && ty.declared_name() == Some(owner) => "स्व".to_string(),
+        other => other.to_string(),
+    });
+    format!("{}({}) -> {}", name, params.collect::<Vec<_>>().join(", "), signature.return_type)
 }
 
 /// The type a reference points to, or the type itself.
@@ -455,6 +478,8 @@ impl TypeChecker {
             functions,
             structs: HashMap::new(),
             enums: HashMap::new(),
+            traits: HashSet::new(),
+            has_trait: HashSet::new(),
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return_type: Type::Rikta,
@@ -472,12 +497,13 @@ impl TypeChecker {
             builtins: self.builtins,
             structs: self.structs,
             enums: self.enums,
+            traits: self.traits,
             methods: self.methods,
         })
     }
 
     fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
-        annotated_type(ann, &self.enums)
+        annotated_type(ann, &self.enums, &self.traits)
     }
 
     /// Whether a value of type `actual` may be used where `expected` is needed.
@@ -497,9 +523,19 @@ impl TypeChecker {
                 self.accepts(a, b)
             }
             // The value is borrowed for this use.
-            (Type::Reference(a), b) => a.as_ref() == b,
+            (Type::Reference(a), b) => a.as_ref() == b || self.has_trait(b, a),
             // Only plain values and strings are copied out of a reference.
             (a, Type::Reference(b)) => a == b.as_ref() && (a.is_copy() || *a == Type::Sutra),
+            _ => self.has_trait(actual, expected),
+        }
+    }
+
+    /// Whether `wanted` is a trait that the structure or enum `ty` has.
+    fn has_trait(&self, ty: &Type, wanted: &Type) -> bool {
+        match (ty, wanted) {
+            (Type::Struct(name) | Type::Enum { name, .. }, Type::Trait(wanted)) => {
+                self.has_trait.contains(&(name.clone(), wanted.clone()))
+            }
             _ => false,
         }
     }
@@ -511,11 +547,17 @@ impl TypeChecker {
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
-        // Pass 1: collect enums, by name first because types may use any of them, then structs
+        // Pass 1: collect enums and traits, by name first because types may use any of them, then structs
         for item in &program.items {
-            if let TopLevelItem::Enum(declared) = item {
-                let info = EnumInfo { is_plain: declared.is_plain(), choices: Vec::new() };
-                self.enums.insert(declared.name.clone(), info);
+            match item {
+                TopLevelItem::Enum(declared) => {
+                    let info = EnumInfo { is_plain: declared.is_plain(), choices: Vec::new() };
+                    self.enums.insert(declared.name.clone(), info);
+                }
+                TopLevelItem::Trait(declared) => {
+                    self.traits.insert(declared.name.clone());
+                }
+                _ => {}
             }
         }
         for item in &program.items {
@@ -573,43 +615,31 @@ impl TypeChecker {
                         },
                     );
                 }
+                TopLevelItem::Trait(declared) => {
+                    for method in &declared.methods {
+                        let signature = self.method_signature(&declared.name, &method.declared);
+                        self.methods.insert((declared.name.clone(), method.declared.name.clone()), signature);
+                    }
+                }
                 TopLevelItem::Impl(imp) => {
-                    let self_ty = self.annotated_type(&TypeAnnotation::Simple(imp.target.clone()));
-                    for method in &imp.methods {
-                        let mut params = Vec::new();
-                        for p in &method.params {
-                            let p_ty = if p.name == "स्व" {
-                                match &p.type_ann {
-                                    sankode_core::TypeAnnotation::Reference(_) => {
-                                        Type::Reference(Box::new(self_ty.clone()))
-                                    }
-                                    sankode_core::TypeAnnotation::MutReference(_) => {
-                                        Type::MutReference(Box::new(self_ty.clone()))
-                                    }
-                                    _ => self_ty.clone(),
-                                }
-                            } else {
-                                self.annotated_type(&p.type_ann)
-                            };
-                            params.push(p_ty);
+                    if self.traits.contains(&imp.target) {
+                        return Err(TypeError::UndefinedStruct { name: imp.target.clone(), span: imp.span });
+                    }
+                    for method in imp.all_methods() {
+                        let signature = self.method_signature(&imp.target, method);
+                        if self.methods.insert((imp.target.clone(), method.name.clone()), signature).is_some() {
+                            let span = if imp.methods.iter().any(|own| own.name == method.name) { method.span } else { imp.span };
+                            return Err(TypeError::MethodTwice { target: imp.target.clone(), method: method.name.clone(), span });
                         }
-                        let return_type = method
-                            .return_type
-                            .as_ref()
-                            .map(|ann| self.annotated_type(ann))
-                            .unwrap_or(Type::Rikta);
-
-                        self.methods.insert(
-                            (imp.target.clone(), method.name.clone()),
-                            FuncSignature {
-                                params,
-                                return_type,
-                                span: method.span,
-                            },
-                        );
                     }
                 }
                 _ => {}
+            }
+        }
+
+        for item in &program.items {
+            if let TopLevelItem::Impl(imp) = item {
+                self.check_trait_of(imp, program)?;
             }
         }
 
@@ -624,12 +654,76 @@ impl TypeChecker {
                         self.check_method(&imp.target, method)?;
                     }
                 }
+                // What a type inherits is checked here, for any type that has the trait.
+                TopLevelItem::Trait(declared) => {
+                    for method in declared.methods.iter().filter(|method| method.has_body) {
+                        self.check_method(&declared.name, &method.declared)?;
+                    }
+                }
                 TopLevelItem::Struct(_) | TopLevelItem::Enum(_) | TopLevelItem::Constant(_) => {}
                 TopLevelItem::Statement(stmt) => self.check_statement(stmt)?,
                 TopLevelItem::Comment(_) => {}
             }
         }
 
+        Ok(())
+    }
+
+    fn method_signature(&self, target: &str, method: &FunctionDecl) -> FuncSignature {
+        let self_ty = self.annotated_type(&TypeAnnotation::Simple(target.to_string()));
+        let params = method.params.iter().map(|param| match &param.type_ann {
+            TypeAnnotation::Reference(_) if param.name == "स्व" => Type::Reference(Box::new(self_ty.clone())),
+            TypeAnnotation::MutReference(_) if param.name == "स्व" => Type::MutReference(Box::new(self_ty.clone())),
+            _ if param.name == "स्व" => self_ty.clone(),
+            ann => self.annotated_type(ann),
+        });
+        FuncSignature {
+            params: params.collect(),
+            return_type: method.return_type.as_ref().map_or(Type::Rikta, |ann| self.annotated_type(ann)),
+            span: method.span,
+        }
+    }
+
+    /// Checks that a विधान of a trait gives its type what the trait promises.
+    fn check_trait_of(&mut self, imp: &ImplBlock, program: &Program) -> Result<(), TypeError> {
+        let Some(of) = &imp.of else { return Ok(()) };
+        let (target, span) = (&imp.target, imp.span);
+        if !self.structs.contains_key(target) && !self.enums.contains_key(target) {
+            return Err(TypeError::UndefinedStruct { name: target.clone(), span });
+        }
+        let target_ty = self.annotated_type(&TypeAnnotation::Simple(target.clone()));
+        if holds_references(&target_ty, &self.structs, &self.enums) {
+            return Err(TypeError::TraitWithReferences { target: target.clone(), span });
+        }
+        let declared: &TraitDecl = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TopLevelItem::Trait(declared) if declared.name == *of => Some(declared),
+                _ => None,
+            })
+            .expect("the parser knows every trait");
+
+        for method in &imp.methods {
+            let key = |owner: &String| (owner.clone(), method.name.clone());
+            let Some(promised) = self.methods.get(&key(of)) else {
+                return Err(TypeError::NotInTrait { method: method.name.clone(), of: of.clone(), span: method.span });
+            };
+            let (promised, given) = (promise(promised, &method.name, of), promise(&self.methods[&key(target)], &method.name, target));
+            if promised != given {
+                return Err(TypeError::Mismatch { expected: promised, found: given, span: method.span });
+            }
+        }
+        let missing: Vec<&str> = declared
+            .methods
+            .iter()
+            .filter(|method| !method.has_body && imp.methods.iter().all(|own| own.name != method.declared.name))
+            .map(|method| method.declared.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(TypeError::MissingMethods { target: target.clone(), of: of.clone(), missing: missing.join(", "), span });
+        }
+        self.has_trait.insert((target.clone(), of.clone()));
         Ok(())
     }
 
@@ -1264,7 +1358,7 @@ impl TypeChecker {
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
                         let (l, r) = (referent(l_ty.clone()), referent(r_ty.clone()));
-                        let has_values = |ty: &Type| matches!(ty, Type::Enum { is_plain: false, .. });
+                        let has_values = |ty: &Type| matches!(ty, Type::Enum { is_plain: false, .. } | Type::Trait(_));
                         if !has_values(&l) && !has_values(&r) && (self.accepts(&l, &r) || self.accepts(&r, &l)) {
                             Ok(Type::Dvaidha)
                         } else {

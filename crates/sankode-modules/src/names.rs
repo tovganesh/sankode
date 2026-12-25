@@ -56,9 +56,18 @@ impl Names<'_> {
                     self.fields(&mut choice.fields);
                 }
             }
+            TopLevelItem::Trait(declared) => {
+                self.own(&mut declared.name);
+                for method in &mut declared.methods {
+                    self.function(&mut method.declared);
+                }
+            }
             TopLevelItem::Impl(block) => {
                 self.own(&mut block.target);
-                for method in &mut block.methods {
+                if let Some(of) = &mut block.of {
+                    self.own(of);
+                }
+                for method in block.methods.iter_mut().chain(&mut block.inherited) {
                     self.function(method);
                 }
             }
