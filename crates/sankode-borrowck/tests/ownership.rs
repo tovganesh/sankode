@@ -353,3 +353,106 @@ fn what_logic_moves_may_not_be_used_again() {
     assert_eq!(check(&format!("{}{}", first, main)), rejected("UseAfterMove", "स"));
     accepts("मान स = [१]।\nयदि सूची_दैर्घ्यम्(स) > ० तथा स[०] > ०\nमुद्रय(स)।\nइति");
 }
+
+// --- प्रत्येक -----------------------------------------------------------------
+
+const BOXES: &str = "मान विकार्य स = [पेटी(सूचिका: [१], नाम: \"प\")]।\n";
+
+#[test]
+fn for_each_leaves_its_list_usable() {
+    accepts("मान विकार्य स = [१, २]।\nप्रत्येक क मध्ये स\nमुद्रय(क, स)।\nपश्य(स)।\nइति\nपूरय(चलऋण स)।\nभक्ष(स)।");
+    accepts("मान स = [१, २]।\nप्रत्येक क मध्ये स\nप्रत्येक ख मध्ये स\nमुद्रय(क + ख)।\nइति\nभङ्ग।\nइति\nभक्ष(स)।");
+    accepts("मान विकार्य स = [१]।\nप्रत्येक क मध्ये ०..सूची_दैर्घ्यम्(स)\nस[क] = स[क] + १।\nइति\nभक्ष(स)।");
+    accepts("प्रत्येक क मध्ये नवा()\nमुद्रय(क)।\nइति");
+}
+
+#[test]
+fn for_each_keeps_its_list_borrowed() {
+    let list = "मान विकार्य स = [१, २]।\nप्रत्येक क मध्ये स\n";
+    rejects(&format!("{}सूची_संयोजय(स, क)।\nइति", list), "MutateWhileBorrowed", "स");
+    rejects(&format!("{}स[०] = क।\nइति", list), "MutateWhileBorrowed", "स");
+    rejects(&format!("{}स = [३]।\nइति", list), "MutateWhileBorrowed", "स");
+    rejects(&format!("{}भक्ष(स)।\nभङ्ग।\nइति", list), "MoveWhileBorrowed", "स");
+    rejects(&format!("{}पूरय(चलऋण स)।\nइति", list), "MutBorrowWhileImmutablyBorrowed", "स");
+    let part = "मान विकार्य प = पेटी(सूचिका: [१], नाम: \"प\")।\nप्रत्येक क मध्ये प.सूचिका\nप.योजय(क)।\nइति";
+    rejects(part, "MutBorrowWhileImmutablyBorrowed", "प");
+}
+
+#[test]
+fn for_each_needs_a_list_it_may_read() {
+    rejects("मान स = [१]।\nभक्ष(स)।\nप्रत्येक क मध्ये स\nइति", "BorrowMoved", "स");
+    rejects(
+        "मान विकार्य स = [१]।\nमान र = चलऋण स।\nप्रत्येक क मध्ये स\nइति",
+        "BorrowWhileMutablyBorrowed",
+        "स",
+    );
+    accepts("मान विकार्य स = [१]।\nमान र = चलऋण स।\nप्रत्येक क मध्ये र\nइति\nसूची_संयोजय(र, १)।");
+}
+
+#[test]
+fn moving_in_for_each_is_moving_in_a_loop() {
+    for repeated in ["[१, २]", "०..२"] {
+        let start = format!("मान ब = [१]।\nप्रत्येक क मध्ये {}\n", repeated);
+        rejects(&format!("{}भक्ष(ब)।\nइति", start), "MoveInLoop", "ब");
+        rejects(&format!("{}यदि क > १\nभक्ष(ब)।\nभङ्ग।\nइति\nइति\nपश्य(ब)।", start), "BorrowMoved", "ब");
+        accepts(&format!("{}भक्ष(ब)।\nभङ्ग।\nइति", start));
+    }
+    // It may not run at all, so what it moves is only maybe given a new value.
+    rejects("मान विकार्य ब = [१]।\nभक्ष(ब)।\nप्रत्येक क मध्ये ०..२\nब = [क]।\nइति\nपश्य(ब)।", "BorrowMoved", "ब");
+}
+
+#[test]
+fn strings_of_for_each_are_copied() {
+    accepts("मान स = [\"अ\", \"ब\"]।\nमान विकार्य ग: सूची[सूत्र] = []।\nप्रत्येक क मध्ये स\nमान ख = क।\nसूची_संयोजय(ग, ख)।\nइति\nमुद्रय(स, ग)।");
+    rejects("प्रत्येक क मध्ये [\"अ\"]\nमान ख = क।\nमुद्रय(क)।\nइति", "UseAfterMove", "क");
+}
+
+#[test]
+fn an_item_kept_after_for_each_keeps_its_list_borrowed() {
+    let keep = "मान प = पेटी(सूचिका: [१], नाम: \"प\")।\nमान विकार्य श = ऋण प।\n";
+    let start = format!("{}{}प्रत्येक क मध्ये स\nश = क।\n", BOXES, keep);
+    accepts(&format!("{}इति\nमुद्रय(श.नाम)।", start));
+    rejects(&format!("{}इति\nसूची_संयोजय(स, पेटी(सूचिका: [], नाम: \"\"))।\nमुद्रय(श.नाम)।", start), "MutateWhileBorrowed", "स");
+    rejects(&format!("{}भङ्ग।\nइति\nस = []।\nमुद्रय(श.नाम)।", start), "MutateWhileBorrowed", "स");
+    let temporary = format!("{}प्रत्येक क मध्ये [पेटी(सूचिका: [], नाम: \"\")]\nश = क।\nइति", keep);
+    rejects(&temporary, "DoesNotLiveLongEnough", "अस्थायि-मानम्");
+    rejects("मान विकार्य श = ऋण ५।\nप्रत्येक क मध्ये [१]\nश = ऋण क।\nइति", "DoesNotLiveLongEnough", "क");
+}
+
+#[test]
+fn items_that_are_references_outlive_their_list() {
+    accepts(
+        "मान अ = [१]।\nमान विकार्य श = ऋण अ।\nयदि सत्यम्\nमान स = [ऋण अ]।\nप्रत्येक क मध्ये स\nश = क।\nइति\nइति\nमुद्रय(श)।",
+    );
+    rejects(
+        "मान विकार्य अ = [१]।\nमान ब = [२]।\nमान विकार्य श = ऋण ब।\nप्रत्येक क मध्ये [ऋण अ]\nश = क।\nइति\nसूची_संयोजय(अ, १)।\nमुद्रय(श)।",
+        "MutateWhileBorrowed",
+        "अ",
+    );
+}
+
+#[test]
+fn an_item_can_be_returned_if_the_list_lives_on() {
+    let find = |param: &str| {
+        check(&format!(
+            "क्रिया प्रथमः(स: {}, अ: ऋण पेटी) -> ऋण पेटी\nप्रत्येक क मध्ये स\nयदि क.नाम == \"प\"\nप्रति क।\nइति\nइति\nप्रति अ।\nइति\n",
+            param
+        ))
+    };
+    assert_eq!(find("ऋण सूची[पेटी]"), Ok(()));
+    assert_eq!(find("सूची[पेटी]"), rejected("ReturnsLocalReference", "स"));
+}
+
+#[test]
+fn for_each_can_return_its_own_list() {
+    let source = "क्रिया यथा() -> सूची[पूर्ण६४]\nमान स = [१]।\nप्रत्येक क मध्ये स\nप्रति स।\nइति\nप्रति [२]।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+#[test]
+fn a_call_in_for_each_cannot_change_its_top_level_list() {
+    let list = "मान विकार्य सर्वे = [१]।\nक्रिया वर्धय() -> रिक्त\nसूची_संयोजय(सर्वे, १)।\nइति\n";
+    let through = |body: &str| check(&format!("{}क्रिया मुख्य() -> रिक्त\nप्रत्येक क मध्ये सर्वे\n{}\nइति\nवर्धय()।\nइति\n", list, body));
+    assert_eq!(through("मुद्रय(क)।"), Ok(()));
+    assert_eq!(through("वर्धय()।"), rejected("MutateWhileBorrowed", "सर्वे"));
+}

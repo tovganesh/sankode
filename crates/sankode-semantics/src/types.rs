@@ -81,6 +81,19 @@ impl Type {
         }
     }
 
+    /// The type of the variable of a प्रत्येक that goes through this type, or
+    /// `None` if it cannot. Numbers, references and strings are copied out of
+    /// the list. It stays the owner of anything else, and lends it.
+    pub fn repeated_item(&self) -> Option<Type> {
+        match self {
+            Type::Reference(inner) | Type::MutReference(inner) => inner.repeated_item(),
+            Type::Soochi(item) if item.is_copy() || **item == Type::Sutra => Some((**item).clone()),
+            Type::Soochi(item) => Some(Type::borrowed((**item).clone(), false)),
+            Type::SoochiAny | Type::Unknown => Some(Type::Unknown),
+            _ => None,
+        }
+    }
+
     pub fn is_reference(&self) -> bool {
         matches!(self, Type::Reference(_) | Type::MutReference(_))
     }

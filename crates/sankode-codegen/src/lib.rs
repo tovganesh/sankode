@@ -71,6 +71,14 @@ impl Operand {
         }
     }
 
+    /// The value as a C `int64_t`, or a runtime error if it is not an integer.
+    fn as_checked_int(self) -> String {
+        match self.kind {
+            Kind::Int => self.code,
+            _ => format!("snk_checked_int({})", self.boxed()),
+        }
+    }
+
     /// The value as a C `bool`, or a runtime error if it is not a boolean.
     fn as_checked_bool(self) -> String {
         match self.kind {
@@ -243,7 +251,7 @@ fn is_assigned(name: &str, body: &[Statement]) -> bool {
         Statement::If { then_branch, else_branch, .. } => {
             is_assigned(name, then_branch) || else_branch.as_ref().is_some_and(|body| is_assigned(name, body))
         }
-        Statement::While { body, .. } => is_assigned(name, body),
+        Statement::While { body, .. } | Statement::ForEach { body, .. } => is_assigned(name, body),
         _ => false,
     })
 }
@@ -647,8 +655,21 @@ int main(int argc, char** argv) {{
     }
 
     fn gen_block(&mut self, body: &[Statement], indent: usize) -> Result<String, CodegenError> {
+        self.gen_block_with(None, body, indent)
+    }
+
+    /// Generates a block that may begin with a variable of its own, given with its value.
+    fn gen_block_with(
+        &mut self,
+        variable: Option<(&str, Operand)>,
+        body: &[Statement],
+        indent: usize,
+    ) -> Result<String, CodegenError> {
         self.scopes.push(Scope::default());
         let mut s = String::new();
+        if let Some((name, value)) = variable {
+            s.push_str(&self.gen_declaration(name, value, &"    ".repeat(indent)));
+        }
         for stmt in body {
             s.push_str(&self.gen_stmt(stmt, indent)?);
         }
@@ -675,12 +696,7 @@ int main(int argc, char** argv) {{
                 if self.scopes.is_empty() {
                     replace_variable(&self.variable_name(name), &value.boxed(), &pad)
                 } else {
-                    let c_name = self.declare_local(name);
-                    let kind = self.kinds.variable(self.body, name);
-                    if kind == Kind::Any {
-                        self.scopes.last_mut().expect("checked above").held.push(c_name.clone());
-                    }
-                    format!("{}{} {} = {};\n", pad, c_type(kind), c_name, value.as_kind(kind))
+                    self.gen_declaration(name, value, &pad)
                 }
             }
             Statement::Assignment { target, value, .. } => {
@@ -740,6 +756,9 @@ int main(int argc, char** argv) {{
                 s.push_str(&format!("{}}}\n", pad));
                 s
             }
+            Statement::ForEach { name, repeated, body, .. } => {
+                self.gen_for_each(name, repeated, body, indent, &mut pre)?
+            }
             Statement::Break { .. } | Statement::Continue { .. } => {
                 let outer_scopes = *self.loops.last().expect("the parser allows these only in a loop");
                 let word = if matches!(stmt, Statement::Break { .. }) { "break" } else { "continue" };
@@ -769,6 +788,62 @@ int main(int argc, char** argv) {{
         };
         let temporaries = std::mem::take(&mut self.temporaries);
         Ok(pre + &line + &drops(&temporaries, &pad))
+    }
+
+    /// Declares a local variable that takes over `value`.
+    fn gen_declaration(&mut self, name: &str, value: Operand, pad: &str) -> String {
+        let c_name = self.declare_local(name);
+        let kind = self.kinds.variable(self.body, name);
+        if kind == Kind::Any {
+            self.scopes.last_mut().expect("locals are declared inside a scope").held.push(c_name.clone());
+        }
+        format!("{}{} {} = {};\n", pad, c_type(kind), c_name, value.as_kind(kind))
+    }
+
+    /// Generates a प्रत्येक. What it goes through is worked out once, in `pre`,
+    /// and the list is held until the loop ends.
+    fn gen_for_each(
+        &mut self,
+        name: &str,
+        repeated: &Repeated,
+        body: &[Statement],
+        indent: usize,
+        pre: &mut String,
+    ) -> Result<String, CodegenError> {
+        let pad = "    ".repeat(indent);
+        let (first, end, i) = (self.fresh_name("n"), self.fresh_name("n"), self.fresh_name("i"));
+        let mut scope = Scope::default();
+        let item = match repeated {
+            Repeated::List(list) => {
+                let value = self.gen_use(list, Use::Take, pre)?.boxed();
+                let list = self.fresh_name("l");
+                pre.push_str(&format!("{}SnkValue {} = {};\n", pad, list, value));
+                pre.push_str(&format!("{}int64_t {} = 0, {} = snk_expect_list({})->len;\n", pad, first, end, list));
+                scope.held.push(list.clone());
+                Operand { code: format!("snk_keep({}.as.list->items[{}])", list, i), kind: Kind::Any }
+            }
+            Repeated::Range { start, end: last } => {
+                // Both are worked out before either is checked, as in the interpreter.
+                let mut limits = Vec::new();
+                for limit in self.gen_operands(&[(start, Use::Look), (last, Use::Look)], pre)? {
+                    let c_name = self.fresh_name("n");
+                    pre.push_str(&format!("{}{} {} = {};\n", pad, c_type(limit.kind), c_name, limit.code));
+                    limits.push(Operand { code: c_name, kind: limit.kind }.as_checked_int());
+                }
+                pre.push_str(&format!("{}int64_t {} = {}, {} = {};\n", pad, first, limits[0], end, limits[1]));
+                Operand { code: i.clone(), kind: Kind::Int }
+            }
+        };
+        let temporaries = std::mem::take(&mut self.temporaries);
+        pre.push_str(&drops(&temporaries, &pad));
+
+        self.scopes.push(scope);
+        self.loops.push(self.scopes.len());
+        let body = self.gen_block_with(Some((name, item)), body, indent + 1)?;
+        self.loops.pop();
+        let scope = self.scopes.pop().expect("the scope pushed above");
+        let head = format!("for (int64_t {} = {}; {} < {}; {}++)", i, first, i, end, i);
+        Ok(format!("{}{} {{\n{}{}}}\n{}", pad, head, body, pad, drops(&scope.held, &pad)))
     }
 
     /// C names of what the innermost scopes hold, leaving out the first `outer_scopes`.
@@ -1738,6 +1813,10 @@ static inline SnkValue snk_neg(SnkValue a) {
 static inline bool snk_checked_bool(SnkValue a) {
     if (a.type != SNK_BOOL) snk_type_error(SNK_BAD_OPERANDS);
     return a.as.b;
+}
+static inline int64_t snk_checked_int(SnkValue a) {
+    if (a.type != SNK_INT) snk_type_error("पूर्ण६४ अपेक्षितम्");
+    return a.as.i;
 }
 static inline SnkValue snk_not(SnkValue a) {
     if (a.type == SNK_BOOL) return snk_val_bool(!a.as.b);

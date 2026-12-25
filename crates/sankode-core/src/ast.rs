@@ -104,6 +104,13 @@ pub enum Statement {
         body: Vec<Statement>,
         span: Span,
     },
+    /// प्रत्येक name मध्ये repeated body इति
+    ForEach {
+        name: String,
+        repeated: Repeated,
+        body: Vec<Statement>,
+        span: Span,
+    },
     /// प्रति expr।
     Return {
         value: Option<Expr>,
@@ -119,6 +126,15 @@ pub enum Statement {
     },
     /// expr। (e.g. मुद्रय("नमस्ते")।)
     Expr(Expr),
+}
+
+/// What a प्रत्येक goes through.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Repeated {
+    /// The items of a list.
+    List(Expr),
+    /// start..end, which leaves out the end.
+    Range { start: Expr, end: Expr },
 }
 
 #[derive(Debug, Clone, PartialEq)]

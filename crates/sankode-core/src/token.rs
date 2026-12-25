@@ -60,6 +60,7 @@ pub enum TokenKind {
     Comma,        // ,
     Colon,        // :
     Dot,          // .
+    DotDot,       // .. (०..५)
     LParen,       // (
     RParen,       // )
     LBracket,     // [
@@ -151,6 +152,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Comma => write!(f, ","),
             TokenKind::Colon => write!(f, ":"),
             TokenKind::Dot => write!(f, "."),
+            TokenKind::DotDot => write!(f, ".."),
             TokenKind::LParen => write!(f, "("),
             TokenKind::RParen => write!(f, ")"),
             TokenKind::LBracket => write!(f, "["),

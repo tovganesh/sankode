@@ -271,6 +271,22 @@ impl Kinds {
                     self.visit(body, condition);
                     self.visit_statements(body, repeated);
                 }
+                Statement::ForEach { name, repeated, body: inner, .. } => {
+                    let kind = match repeated {
+                        // What a list holds is not known.
+                        Repeated::List(list) => {
+                            self.visit(body, list);
+                            Kind::Any
+                        }
+                        Repeated::Range { start, end } => {
+                            self.visit(body, start);
+                            self.visit(body, end);
+                            Kind::Int
+                        }
+                    };
+                    self.widen_variable(body, name, kind);
+                    self.visit_statements(body, inner);
+                }
                 Statement::Break { .. } | Statement::Continue { .. } => {}
                 Statement::Return { value, .. } => {
                     let kind = value.as_ref().map_or(Kind::Any, |value| self.visit(body, value));

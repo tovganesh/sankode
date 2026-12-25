@@ -78,7 +78,7 @@ To maintain clarity and adhere to the principle of *lāghava* (minimality), Sank
 | `अन्यथायदि` | Anyathāyadi | Further conditional branch | `else if` / `elif` |
 | `अन्यथा` | Anyathā | Fallback branch | `else` |
 | `यावत्` | Yāvat | Loop with condition | `while` |
-| `प्रत्येक` | Pratyeka | Collection iteration loop | `for ... in` |
+| `प्रत्येक` | Pratyeka | Loop over a list (`प्रत्येक क मध्ये सूची`) or numbers (`प्रत्येक क मध्ये ०..५`) | `for ... in` |
 | `इति` | Iti | Universal block / clause closure | `end` / `fi` / `}` |
 | `प्रति` | Prati | Return statement / Yield value | `return` |
 | `भङ्ग` | Bhaṅga | Loop break | `break` |

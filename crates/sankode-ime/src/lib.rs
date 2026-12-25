@@ -332,6 +332,7 @@ mod tests {
         assert_eq!(Transliterator::to_devanagari("nahi yadi tatha athava"), "नहि यदि तथा अथवा");
         assert_eq!(Transliterator::to_devanagari("tathA athavA"), "तथा अथवा");
         assert_eq!(Transliterator::to_devanagari("anyathayadi anyathAyadi"), "अन्यथायदि अन्यथायदि");
+        assert_eq!(Transliterator::to_devanagari("pratyeka ka madhye 0..5"), "प्रत्येक क मध्ये ०..५");
     }
 
     #[test]

@@ -168,10 +168,16 @@ impl<'a> Lexer<'a> {
                     kind: TokenKind::Colon,
                     span: self.current_span(start_line, start_col, start_offset),
                 }),
-                '.' => tokens.push(Token {
-                    kind: TokenKind::Dot,
-                    span: self.current_span(start_line, start_col, start_offset),
-                }),
+                '.' => {
+                    let is_double = self.peek() == Some('.');
+                    if is_double {
+                        self.advance();
+                    }
+                    tokens.push(Token {
+                        kind: if is_double { TokenKind::DotDot } else { TokenKind::Dot },
+                        span: self.current_span(start_line, start_col, start_offset),
+                    });
+                }
                 '+' => tokens.push(Token {
                     kind: TokenKind::Plus,
                     span: self.current_span(start_line, start_col, start_offset),

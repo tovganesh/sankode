@@ -1,5 +1,5 @@
 use sankode_core::{
-    BinaryOp, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Span, Statement,
+    BinaryOp, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
     StructDecl, Token, TokenKind, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use thiserror::Error;
@@ -18,9 +18,13 @@ pub enum ParseError {
     InvalidExpression(Span),
     #[error("वाक्यरचनायां गभीरतासीमोल्लङ्घनम् (Parser recursion limit exceeded) at {0}")]
     RecursionLimitExceeded(Span),
-    #[error("'{word}' यावत्-चक्रे एव प्रयुज्यते (allowed only inside a loop) at {span}")]
+    #[error("'{word}' चक्रे एव प्रयुज्यते (allowed only inside a loop) at {span}")]
     OutsideLoop { word: String, span: Span },
 }
+
+/// Stands between the variable of a प्रत्येक and what it goes through. It has a
+/// meaning only there, and can be a name anywhere else.
+const AMONG: &str = "मध्ये";
 
 /// How tightly operators bind, loosest first. All group from the left.
 const OR: u8 = 1;
@@ -377,6 +381,29 @@ impl Parser {
         }
     }
 
+    fn parse_name(&mut self, expected: &str) -> Result<String, ParseError> {
+        let cur = self.current().clone();
+        match cur.kind {
+            TokenKind::Identifier(name) => {
+                self.advance();
+                Ok(name)
+            }
+            found => Err(ParseError::UnexpectedToken { expected: expected.to_string(), found, span: cur.span }),
+        }
+    }
+
+    /// Reads the statements of a loop, and returns them with the place of its इति.
+    fn parse_loop_body(&mut self) -> Result<(Vec<Statement>, Span), ParseError> {
+        let mut body = Vec::new();
+        self.loop_depth += 1;
+        while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
+            body.push(self.parse_statement()?);
+        }
+        self.loop_depth -= 1;
+        let end = self.consume(TokenKind::Iti, "इति")?.span;
+        Ok((body, end))
+    }
+
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
         let cur = self.current().clone();
         match cur.kind {
@@ -389,20 +416,7 @@ impl Parser {
                     is_mut = true;
                 }
 
-                let var_name = match self.peek_kind() {
-                    TokenKind::Identifier(id) => {
-                        let id = id.clone();
-                        self.advance();
-                        id
-                    }
-                    _ => {
-                        return Err(ParseError::UnexpectedToken {
-                            expected: "चर-नाम (Variable name)".to_string(),
-                            found: self.peek_kind().clone(),
-                            span: self.current().span,
-                        });
-                    }
-                };
+                let var_name = self.parse_name("चर-नाम (Variable name)")?;
 
                 let type_ann = if self.check(&TokenKind::Colon) {
                     self.advance();
@@ -469,17 +483,39 @@ impl Parser {
             TokenKind::Yavat => {
                 self.advance();
                 let condition = self.parse_expression()?;
-                let mut body = Vec::new();
-                self.loop_depth += 1;
-                while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-                    body.push(self.parse_statement()?);
-                }
-                self.loop_depth -= 1;
-                let end_tok = self.consume(TokenKind::Iti, "इति")?;
+                let (body, end) = self.parse_loop_body()?;
                 Ok(Statement::While {
                     condition,
                     body,
-                    span: cur.span.merge(end_tok.span),
+                    span: cur.span.merge(end),
+                })
+            }
+
+            // प्रत्येक x मध्ये list ... इति or प्रत्येक x मध्ये start..end ... इति
+            TokenKind::Pratyeka => {
+                self.advance();
+                let name = self.parse_name("चर-नाम (Variable name)")?;
+                if !matches!(self.peek_kind(), TokenKind::Identifier(word) if word == AMONG) {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: AMONG.to_string(),
+                        found: self.peek_kind().clone(),
+                        span: self.current().span,
+                    });
+                }
+                self.advance();
+                let first = self.parse_expression()?;
+                let repeated = if self.check(&TokenKind::DotDot) {
+                    self.advance();
+                    Repeated::Range { start: first, end: self.parse_expression()? }
+                } else {
+                    Repeated::List(first)
+                };
+                let (body, end) = self.parse_loop_body()?;
+                Ok(Statement::ForEach {
+                    name,
+                    repeated,
+                    body,
+                    span: cur.span.merge(end),
                 })
             }
 
