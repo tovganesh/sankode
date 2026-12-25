@@ -1,7 +1,8 @@
 use sankode_core::{
-    BinaryOp, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
+    BinaryOp, ConstantDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
     StructDecl, Token, TokenKind, TopLevelItem, TypeAnnotation, UnaryOp,
 };
+use std::collections::HashSet;
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq)]
@@ -20,6 +21,10 @@ pub enum ParseError {
     RecursionLimitExceeded(Span),
     #[error("'{word}' चक्रे एव प्रयुज्यते (allowed only inside a loop) at {span}")]
     OutsideLoop { word: String, span: Span },
+    #[error("स्थिरं क्रियाभ्यः खण्डेभ्यश्च बहिः एव लिख्यते (Constants belong outside functions and blocks) at {0}")]
+    ConstantInside(Span),
+    #[error("स्थिरस्य नाम '{name}' पुनः न प्रयोज्यम् (The name of a constant cannot be declared again) at {span}")]
+    ConstantNameTaken { name: String, span: Span },
 }
 
 /// Stands between the variable of a प्रत्येक and what it goes through. It has a
@@ -114,6 +119,8 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut items = Vec::new();
+        let mut constants = HashSet::new();
+        let mut variables = HashSet::new();
 
         while !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
@@ -129,17 +136,53 @@ impl Parser {
                     let imp = self.parse_impl()?;
                     items.push(TopLevelItem::Impl(imp));
                 }
+                TokenKind::Sthira => {
+                    let constant = self.parse_constant()?;
+                    let name = &constant.name;
+                    if variables.contains(name) || !constants.insert(name.clone()) {
+                        return Err(ParseError::ConstantNameTaken { name: name.clone(), span: constant.span });
+                    }
+                    items.push(TopLevelItem::Constant(constant));
+                }
                 TokenKind::DoubleDanda => {
                     self.advance();
                 }
                 _ => {
                     let stmt = self.parse_statement()?;
+                    if let Statement::VarDecl { name, span, .. } = &stmt {
+                        if constants.contains(name) {
+                            return Err(ParseError::ConstantNameTaken { name: name.clone(), span: *span });
+                        }
+                        variables.insert(name.clone());
+                    }
                     items.push(TopLevelItem::Statement(stmt));
                 }
             }
         }
 
         Ok(Program { items })
+    }
+
+    /// Reads स्थिर x [: T] = expr।
+    fn parse_constant(&mut self) -> Result<ConstantDecl, ParseError> {
+        let start = self.consume(TokenKind::Sthira, "स्थिर")?.span;
+        let name = self.parse_name("स्थिर-नाम (Constant name)")?;
+        let (type_ann, value, end) = self.parse_type_and_value()?;
+        Ok(ConstantDecl { name, type_ann, value, span: start.merge(end) })
+    }
+
+    /// Reads the [: T] = expr। of a declaration, and returns it with the place of its end.
+    fn parse_type_and_value(&mut self) -> Result<(Option<TypeAnnotation>, Expr, Span), ParseError> {
+        let type_ann = if self.check(&TokenKind::Colon) {
+            self.advance();
+            Some(self.parse_type_annotation()?)
+        } else {
+            None
+        };
+        self.consume(TokenKind::Equal, "=")?;
+        let value = self.parse_expression()?;
+        let end = self.consume(TokenKind::Danda, "। (Danda terminator)")?.span;
+        Ok((type_ann, value, end))
     }
 
     fn parse_struct(&mut self) -> Result<StructDecl, ParseError> {
@@ -416,27 +459,12 @@ impl Parser {
                     is_mut = true;
                 }
 
-                let var_name = self.parse_name("चर-नाम (Variable name)")?;
-
-                let type_ann = if self.check(&TokenKind::Colon) {
-                    self.advance();
-                    Some(self.parse_type_annotation()?)
-                } else {
-                    None
-                };
-
-                self.consume(TokenKind::Equal, "=")?;
-                let init = self.parse_expression()?;
-                let danda = self.consume(TokenKind::Danda, "। (Danda terminator)")?;
-
-                Ok(Statement::VarDecl {
-                    name: var_name,
-                    is_mut,
-                    type_ann,
-                    init,
-                    span: cur.span.merge(danda.span),
-                })
+                let name = self.parse_name("चर-नाम (Variable name)")?;
+                let (type_ann, init, end) = self.parse_type_and_value()?;
+                Ok(Statement::VarDecl { name, is_mut, type_ann, init, span: cur.span.merge(end) })
             }
+
+            TokenKind::Sthira => Err(ParseError::ConstantInside(cur.span)),
 
             // यदि condition ... [अन्यथायदि condition ...]* [अन्यथा ...] इति
             TokenKind::Yadi => {

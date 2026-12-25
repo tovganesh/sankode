@@ -445,6 +445,7 @@ version = "0.1.0"
 dependencies = [
  "colored",
  "sankode-core",
+ "sankode-eval",
  "sankode-lexer",
  "sankode-parser",
  "thiserror",

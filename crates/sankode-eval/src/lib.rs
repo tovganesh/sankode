@@ -1,5 +1,9 @@
+mod constants;
+
+pub use constants::{constant_values, ConstantError};
+
 use sankode_core::{
-    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, Expr, ExprKind, FunctionDecl, Program,
+    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, ConstantDecl, Expr, ExprKind, FunctionDecl, Program,
     Repeated, Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::cell::RefCell;
@@ -29,6 +33,8 @@ pub enum RuntimeError {
     FileIo(String),
     #[error("पाठन-दोषः (Parse error): {0}")]
     ParseError(String),
+    #[error("{0}")]
+    Constant(#[from] ConstantError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +165,9 @@ pub struct Interpreter {
     pub methods: HashMap<(String, String), FunctionDecl>,
     pub structs: HashMap<String, StructDecl>,
     pub global_env: Rc<RefCell<Env>>,
+    /// Constants that were loaded but have no value yet.
+    pub constants: Vec<ConstantDecl>,
+    constant_values: HashMap<String, Value>,
     pub top_level_statements: Vec<Statement>,
     pub stdout_capture: Option<Vec<String>>,
     pub step_count: usize,
@@ -174,6 +183,8 @@ impl Interpreter {
             methods: HashMap::new(),
             structs: HashMap::new(),
             global_env: Rc::new(RefCell::new(Env::new())),
+            constants: Vec::new(),
+            constant_values: HashMap::new(),
             top_level_statements: Vec::new(),
             stdout_capture: None,
             step_count: 0,
@@ -200,6 +211,9 @@ impl Interpreter {
                         );
                     }
                 }
+                TopLevelItem::Constant(constant) => {
+                    self.constants.push(constant.clone());
+                }
                 TopLevelItem::Statement(stmt) => {
                     self.top_level_statements.push(stmt.clone());
                 }
@@ -208,7 +222,19 @@ impl Interpreter {
         }
     }
 
+    /// Calculates the constants that were loaded since the last time.
+    pub fn define_constants(&mut self) -> Result<(), RuntimeError> {
+        let loaded = std::mem::take(&mut self.constants);
+        for (name, value) in constants::calculate(&loaded.iter().collect::<Vec<_>>(), &self.constant_values)? {
+            self.global_env.borrow_mut().define(name.clone(), value.clone(), false);
+            self.constant_values.insert(name, value);
+        }
+        Ok(())
+    }
+
     pub fn run_main(&mut self) -> Result<Value, RuntimeError> {
+        self.define_constants()?;
+
         // Execute top-level script statements first
         for stmt in &self.top_level_statements.clone() {
             if let Flow::Return(val) = self.execute_statement(stmt, self.global_env.clone())? {
@@ -235,6 +261,10 @@ impl Interpreter {
             }
             _ => {
                 self.execute_statement(stmt, self.global_env.clone())?;
+                if let Statement::VarDecl { name, .. } = stmt {
+                    // In a session, a variable may take the place of a constant.
+                    self.constant_values.remove(name);
+                }
                 Ok(None)
             }
         }

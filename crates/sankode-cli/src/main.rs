@@ -280,7 +280,8 @@ fn run_repl() {
                 let _ = rl.add_history_entry(line.as_str());
 
                 // Wrap statement in main if needed or evaluate line
-                let wrapped = if !trimmed.starts_with("क्रिया") {
+                let is_constant = trimmed.split_whitespace().next() == Some("स्थिर");
+                let wrapped = if !trimmed.starts_with("क्रिया") && !is_constant {
                     format!("क्रिया मुख्य() -> रिक्त\n{}\nइति", trimmed)
                 } else {
                     trimmed.to_string()
@@ -293,7 +294,12 @@ fn run_repl() {
                         match parser.parse_program() {
                             Ok(prog) => {
                                 interpreter.load_program(&prog);
-                                if let Err(e) = interpreter.run_main() {
+                                let result = if is_constant {
+                                    interpreter.define_constants()
+                                } else {
+                                    interpreter.run_main().map(|_| ())
+                                };
+                                if let Err(e) = result {
                                     eprintln!("{} {}", "दोषः:".red(), e);
                                 }
                             }

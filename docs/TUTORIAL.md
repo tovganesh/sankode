@@ -47,6 +47,7 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `kriya` | `क्रिया` | Function declaration |
 | `man` | `मान` | Variable declaration |
 | `vikarya` | `विकार्य` | Mutable modifier |
+| `sthira` | `स्थिर` | Constant declaration |
 | `yadi` | `यदि` | If branch |
 | `anyathayadi` | `अन्यथायदि` | Else-if branch |
 | `anyatha` | `अन्यथा` | Else branch |
@@ -143,6 +144,27 @@ To allow a variable to be modified, declare it with `विकार्य`:
 ```
 
 The same holds for the contents of lists and structures: a list bound without `विकार्य` cannot be changed or appended to.
+
+### 5.3 Constants (`स्थिर`)
+A `स्थिर` gives a name to a fixed value that the whole program can use. Its value can be calculated from other constants:
+
+```sankode
+स्थिर विस्तारः = ८।
+स्थिर क्षेत्रफलम् = विस्तारः * औन्नत्यम्।
+स्थिर औन्नत्यम् = ५।
+स्थिर सीमा: अपू८ = क्षेत्रफलम् * २।
+स्थिर शीर्षकम् = "क्षेत्रम्: " + क्षेत्रफलम्।
+
+क्रिया मुख्य() -> रिक्त
+    मुद्रय(शीर्षकम्, ", सीमा: ", सीमा)।      ॥ क्षेत्रम्: ४०, सीमा: ८० ॥
+इति
+```
+
+- Constants are written outside functions and blocks, in any order.
+- The value may use numbers, strings, `सत्यम्` and `मिथ्या`, other constants, and operators. Variables, function calls, lists, and structures are not allowed.
+- All values are worked out before the program runs. A division by zero, a value too large for its type, or a constant that depends on itself is therefore an error even if the constant is never used.
+- A constant never changes and is never moved, so a string constant can be passed to any number of functions.
+- No other constant or top-level variable can have the same name. A parameter or a variable inside a function or block can, and hides the constant there.
 
 ---
 

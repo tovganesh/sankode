@@ -321,3 +321,55 @@ fn for_each_may_end_without_returning() {
     let inner = "यावत् सत्यम्\nप्रत्येक ख मध्ये ०..५\nभङ्ग।\nइति\nइति";
     assert_eq!(check_integer_function(inner), Ok(()));
 }
+
+// --- स्थिर --------------------------------------------------------------------
+
+#[test]
+fn a_constant_has_the_type_of_its_value() {
+    let source = |uses: &str| {
+        format!("क्रिया मुख्य() -> रिक्त\n{}\nइति\nस्थिर द = न * २।\nस्थिर न = ३।\nस्थिर अं = १.५।\nस्थिर ना = \"अ\" + न।\nस्थिर स = न > २।\n", uses)
+    };
+    let good = "मान क: पूर्ण६४ = द।\nमान ख: अंश६४ = अं।\nमान ग: सूत्र = ना।\nमान घ: द्वैध = स।\nयदि स\nप्रत्येक इ मध्ये ०..द\nइति\nइति";
+    assert_eq!(check(&source(good)), Ok(()));
+    assert_mismatch(check(&source("मान क: सूत्र = द।")));
+    assert_mismatch(check(&source("मुद्रय(न + अं)।")));
+}
+
+#[test]
+fn a_constant_must_fit_its_declared_type() {
+    assert_eq!(check("स्थिर क = १०।\nस्थिर ख: पूर्ण८ = क * १०।\nमान ग: पूर्ण८ = ख।"), Ok(()));
+    assert_out_of_range(check("स्थिर क = १०।\nस्थिर ख: पूर्ण८ = क * २०।"), "२००", "पूर्ण८");
+    assert_out_of_range(check("स्थिर ख: अपू८ = १ - २।"), "-१", "अपू८");
+    for wrong in ["स्थिर क: सूत्र = ५।", "स्थिर क: अंश६४ = ५।", "स्थिर क: सूची[पूर्ण६४] = ५।", "स्थिर क: पूर्ण६४ = ५.०।"] {
+        assert_mismatch(check(wrong));
+    }
+}
+
+#[test]
+fn parts_of_a_constant_that_are_not_calculated_must_fit_too() {
+    assert_mismatch(check("स्थिर क = मिथ्या तथा १ == \"अ\"।"));
+    assert_mismatch(check("स्थिर ख = सत्यम् अथवा क + १ == २।\nस्थिर क: पूर्ण८ = १।"));
+    assert_eq!(check("स्थिर क = मिथ्या तथा १ / ० == १।"), Ok(()));
+}
+
+#[test]
+fn a_constant_never_changes() {
+    for change in ["न = ५।", "न = न।", "मान र = चलऋण न।"] {
+        assert_immutable(check(&format!("स्थिर न = ३।\nक्रिया मुख्य() -> रिक्त\n{}\nइति\n", change)), "न");
+    }
+    assert_immutable(check("स्थिर न = ३।\nन = ५।"), "न");
+}
+
+#[test]
+fn a_constant_that_cannot_be_calculated_is_an_error() {
+    for wrong in ["स्थिर क = १ / ०।", "स्थिर क = क।", "स्थिर क = सूत्र_रूप(५)।", "मान च = १।\nस्थिर क = च।"] {
+        assert!(matches!(check(wrong), Err(TypeError::Constant(_))), "{}", wrong);
+    }
+}
+
+#[test]
+fn a_variable_may_hide_a_constant() {
+    let source = "स्थिर न = ३।\nक्रिया फ(न: सूत्र) -> सूत्र\nप्रति न।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nयदि न > २\nमान विकार्य न = \"अ\"।\nन = फ(न)।\nइति\nमान क: पूर्ण६४ = न।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}

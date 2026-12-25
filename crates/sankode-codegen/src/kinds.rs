@@ -65,6 +65,15 @@ pub fn unary_kind(op: &UnaryOp, operand: Kind) -> Kind {
     }
 }
 
+fn literal_kind(expr: &Expr) -> Kind {
+    match expr.kind {
+        ExprKind::DevanagariInteger(..) => Kind::Int,
+        ExprKind::DevanagariFloat(..) => Kind::Float,
+        ExprKind::BoolLiteral(_) => Kind::Bool,
+        _ => Kind::Any,
+    }
+}
+
 /// The kind a built-in function returns, or `None` for the program's own.
 pub fn builtin_kind(name: &str) -> Option<Kind> {
     Some(match name {
@@ -88,6 +97,7 @@ struct Body {
 }
 
 pub struct Kinds {
+    constants: HashMap<String, Kind>,
     /// Top-level variables. Functions may use one before it has a value, so
     /// these names are never known to hold a plain value.
     globals: HashSet<String>,
@@ -105,8 +115,10 @@ pub struct Kinds {
 pub const TOP_LEVEL: usize = 0;
 
 impl Kinds {
-    pub fn of(program: &Program) -> Kinds {
+    /// `constants` holds the value of each constant, as a literal.
+    pub fn of(program: &Program, constants: &HashMap<String, Expr>) -> Kinds {
         let mut kinds = Kinds {
+            constants: constants.iter().map(|(name, value)| (name.clone(), literal_kind(value))).collect(),
             globals: HashSet::new(),
             bodies: vec![Body { parent: None, params: Vec::new(), names: HashMap::new(), result: Kind::Any }],
             functions: HashMap::new(),
@@ -139,7 +151,7 @@ impl Kinds {
                     }
                     code.push((TOP_LEVEL, std::slice::from_ref(stmt)));
                 }
-                TopLevelItem::Comment(_) => {}
+                TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
             }
         }
 
@@ -301,15 +313,26 @@ impl Kinds {
         }
     }
 
+    /// The kind of a name. A constant can have the name of a variable in the
+    /// same body, and then it may be either.
+    fn named(&self, body: usize, name: &str) -> Kind {
+        let is_self = name == "स्व" && self.bodies[body].parent.is_some();
+        match (self.constants.get(name), self.bodies[body].names.get(name)) {
+            (Some(constant), None) if !is_self => *constant,
+            (Some(constant), Some(variable)) => constant.join(*variable),
+            _ => self.variable(body, name),
+        }
+    }
+
     /// Returns the kind of an expression, and widens every place that it or a
     /// part of it is passed to.
     fn visit(&mut self, body: usize, expr: &Expr) -> Kind {
         match &expr.kind {
-            ExprKind::DevanagariInteger(..) => Kind::Int,
-            ExprKind::DevanagariFloat(..) => Kind::Float,
-            ExprKind::BoolLiteral(_) => Kind::Bool,
-            ExprKind::StringLiteral(_) => Kind::Any,
-            ExprKind::Identifier(name) => self.variable(body, name),
+            ExprKind::DevanagariInteger(..)
+            | ExprKind::DevanagariFloat(..)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::StringLiteral(_) => literal_kind(expr),
+            ExprKind::Identifier(name) => self.named(body, name),
             ExprKind::Binary { left, op, right } => {
                 let left = self.visit(body, left);
                 let right = self.visit(body, right);
