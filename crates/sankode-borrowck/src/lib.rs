@@ -240,6 +240,15 @@ fn without_borrow(expr: &Expr) -> &Expr {
     }
 }
 
+/// The name of the variable or constant that `expr` is a part of.
+fn whole_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name),
+        ExprKind::FieldAccess { target, .. } | ExprKind::Index { target, .. } => whole_name(target),
+        _ => None,
+    }
+}
+
 fn without_reference(ty: &Type) -> &Type {
     match ty {
         Type::Reference(inner) | Type::MutReference(inner) => inner,
@@ -955,7 +964,13 @@ impl<'a> Checker<'a> {
             | ExprKind::StringLiteral(_)
             | ExprKind::BoolLiteral(_) => Ok(Loans::new()),
             ExprKind::Identifier(name) => {
-                let Some(var) = self.find(name) else { return Ok(Loans::new()) };
+                let Some(var) = self.find(name) else {
+                    // A constant stays where it is.
+                    return match program.type_of(expr) {
+                        ty if is_copied(ty) || *ty == Type::Sutra => Ok(Loans::new()),
+                        _ => Err(BorrowError::MoveOutOfPart { name: name.clone(), span: expr.span }),
+                    };
+                };
                 self.take_variable(var, program.type_of(expr), expr.span)
             }
             ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
@@ -965,7 +980,7 @@ impl<'a> Checker<'a> {
                 }
                 let ty = program.type_of(expr);
                 if !is_copied(ty) && *ty != Type::Sutra && (place.var.is_some() || place.behind_reference) {
-                    let name = place.var.map_or(TEMPORARY.to_string(), |var| self.name(var));
+                    let name = whole_name(expr).unwrap_or(TEMPORARY).to_string();
                     return Err(BorrowError::MoveOutOfPart { name, span: expr.span });
                 }
                 let mut loans = place.loans;

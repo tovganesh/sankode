@@ -212,7 +212,7 @@ fn literal(value: Value) -> Expr {
         Value::Float(f) => ExprKind::DevanagariFloat(f, String::new()),
         Value::String(s) => ExprKind::StringLiteral(s),
         Value::Bool(b) => ExprKind::BoolLiteral(b),
-        _ => unreachable!("constants are plain values and texts"),
+        _ => unreachable!("the value holds no others"),
     };
     Expr { kind, span: Span::default() }
 }
@@ -312,7 +312,8 @@ fn contains_call(expr: &Expr) -> bool {
 
 impl CodeGenerator {
     pub fn new(program: &Program) -> Result<Self, CodegenError> {
-        let constants = constant_values(program)?.into_iter().map(|(name, value)| (name, literal(value))).collect();
+        let plain = constant_values(program)?.into_iter().filter(|(_, value)| !value.holds_values());
+        let constants = plain.map(|(name, value)| (name, literal(value))).collect();
         Ok(CodeGenerator {
             current_struct: None,
             kinds: Kinds::of(program, &constants),
@@ -1510,8 +1511,28 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 }
 
 pub fn generate_c_source(program: &Program) -> Result<String, CodegenError> {
-    let mut cg = CodeGenerator::new(program)?;
-    cg.generate_c(program)
+    let program = with_shared_constants(program)?;
+    let mut cg = CodeGenerator::new(&program)?;
+    cg.generate_c(&program)
+}
+
+/// The program with a top-level variable for each constant that is a list,
+/// structure or choice. They get their values before anything else runs.
+fn with_shared_constants(program: &Program) -> Result<Program, CodegenError> {
+    let declared = program.items.iter().filter_map(|item| match item {
+        TopLevelItem::Constant(constant) => Some((constant.name.as_str(), constant)),
+        _ => None,
+    });
+    let declared: HashMap<&str, &ConstantDecl> = declared.collect();
+    let shared: Vec<String> =
+        constant_values(program)?.into_iter().filter(|(_, value)| value.holds_values()).map(|(name, _)| name).collect();
+    let is_shared = |item: &TopLevelItem| matches!(item, TopLevelItem::Constant(constant) if shared.contains(&constant.name));
+    let variables = shared.iter().map(|name| {
+        let ConstantDecl { name, type_ann, value, span } = declared[name.as_str()].clone();
+        TopLevelItem::Statement(Statement::VarDecl { name, is_mut: false, type_ann, init: value, span })
+    });
+    let others = program.items.iter().filter(|item| !is_shared(item)).cloned();
+    Ok(Program { items: variables.chain(others).collect() })
 }
 
 pub fn compile_program_to_binary(program: &Program, output_exe: &Path) -> Result<(), CodegenError> {

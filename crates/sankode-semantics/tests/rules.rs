@@ -367,6 +367,36 @@ fn a_constant_that_cannot_be_calculated_is_an_error() {
     }
 }
 
+fn check_with_constants(rest: &str) -> Result<(), TypeError> {
+    check(&format!(
+        "{}संरचना पेटी\nसू: सूची[पूर्ण६४]।\nइति\nविधान पेटी\nक्रिया दैर्घ्यम्(ऋण स्व) -> पूर्ण६४\nप्रति सूची_दैर्घ्यम्(स्व.सू)।\nइति\nक्रिया वर्धय(चलऋण स्व)\nस्व.सू[०] = १।\nइति\nइति\n\
+         स्थिर पे = पेटी(सू: सं)।\nस्थिर सं = [न, २]।\nस्थिर न = १।\nस्थिर दि = दिक्.उत्तरा।\nस्थिर आ: सूची[आकृतिः] = [आकृतिः.वृत्तम्(त्रि: १.०)]।\n{}",
+        SHAPE, rest
+    ))
+}
+
+#[test]
+fn a_constant_can_be_a_list_a_structure_or_a_choice() {
+    let main = |body: &str| check_with_constants(&format!("क्रिया मुख्य()\n{}\nइति\n", body));
+    let good = "मान क: पूर्ण६४ = सं[०] + पे.सू[१] + पे.दैर्घ्यम्()।\nमान द: दिक् = दि।\nप्रत्येक अ मध्ये आ\nपरीक्ष्य अ\nयदा वृत्तम्(त्रि)\nमान ख: अंश६४ = त्रि।\nअन्यथा\nइति\nइति\nमान र: ऋण पेटी = ऋण पे।";
+    assert_eq!(main(good), Ok(()));
+    assert_mismatch(main("मान क: सूत्र = सं[०]।"));
+    for (change, name) in [("सं[०] = ५।", "सं"), ("सूची_संयोजय(सं, ५)।", "सं"), ("पे.सू = [१]।", "पे"), ("पे.सू[०] = १।", "पे"), ("पे.वर्धय()।", "पे"), ("मान र = चलऋण सं।", "सं"), ("सं = [१]।", "सं")] {
+        assert_immutable(main(change), name);
+    }
+}
+
+#[test]
+fn what_a_constant_holds_must_fit_its_type() {
+    for good in ["स्थिर क: सूची[पूर्ण८] = [१, १२७]।", "स्थिर क: सूची[सूची[सूत्र]] = [[], [\"अ\"]]।", "स्थिर क: सूची = [१, २]।", "स्थिर क = पेटी(सू: [])।"] {
+        assert_eq!(check_with_constants(good), Ok(()), "{}", good);
+    }
+    assert_out_of_range(check_with_constants("स्थिर क: सूची[पूर्ण८] = [१२८]।"), "१२८", "पूर्ण८");
+    for wrong in ["स्थिर क: सूची[सूत्र] = [१]।", "स्थिर क = [१, \"अ\"]।", "स्थिर क = पेटी(सू: १)।", "स्थिर क: पूर्ण६४ = [१]।", "स्थिर क: ऋण सूची[पूर्ण६४] = [१]।", "स्थिर क: आकृतिः = दिक्.उत्तरा।"] {
+        assert_mismatch(check_with_constants(wrong));
+    }
+}
+
 #[test]
 fn a_variable_may_hide_a_constant() {
     let source = "स्थिर न = ३।\nक्रिया फ(न: सूत्र) -> सूत्र\nप्रति न।\nइति\n\

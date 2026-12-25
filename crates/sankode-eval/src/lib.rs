@@ -53,6 +53,13 @@ pub enum Value {
     Unit,
 }
 
+impl Value {
+    /// Whether this is a list, structure or choice, which can hold other values.
+    pub fn holds_values(&self) -> bool {
+        matches!(self, Value::List(_) | Value::Struct { .. } | Value::Choice(_))
+    }
+}
+
 /// A choice of an enum with its values, which never change.
 #[derive(Debug, PartialEq)]
 pub struct Choice {
@@ -386,7 +393,7 @@ impl Interpreter {
     /// Calculates the constants that were loaded since the last time.
     pub fn define_constants(&mut self) -> Result<(), RuntimeError> {
         let loaded = std::mem::take(&mut self.constants);
-        for (name, value) in constants::calculate(&loaded.iter().collect::<Vec<_>>(), &self.constant_values)? {
+        for (name, value) in constants::calculate(&loaded.iter().collect::<Vec<_>>(), &self.constant_values, &self.enums)? {
             self.global_env.borrow_mut().define(name.clone(), value.clone(), false);
             self.constant_values.insert(name, value);
         }

@@ -812,31 +812,38 @@ impl TypeChecker {
 
     /// Gives every constant its type. All of them can be used from the start.
     fn check_constants(&mut self, program: &Program) -> Result<(), TypeError> {
-        let values: HashMap<String, Value> = constant_values(program)?.into_iter().collect();
-        let constants = || {
-            program.items.iter().filter_map(|item| match item {
-                TopLevelItem::Constant(constant) => Some(constant),
-                _ => None,
-            })
-        };
-        for constant in constants() {
-            let ty = self.constant_type(constant, &values[&constant.name])?;
-            self.define_var(constant.name.clone(), ty, false, constant.span);
-        }
-        // The calculation skips what तथा and अथवा do not need. Its types must fit too.
-        for constant in constants() {
-            self.check_expr(&constant.value)?;
+        let constants = program.items.iter().filter_map(|item| match item {
+            TopLevelItem::Constant(constant) => Some((constant.name.as_str(), constant)),
+            _ => None,
+        });
+        let constants: HashMap<&str, &ConstantDecl> = constants.collect();
+        // Each comes after those it needs.
+        for (name, value) in constant_values(program)? {
+            let constant = constants[name.as_str()];
+            // The calculation skips what तथा and अथवा do not need. Its types must fit too.
+            let ty = if value.holds_values() {
+                self.type_of_first_value(constant.type_ann.as_ref(), &constant.value, constant.span)?
+            } else {
+                self.check_expr(&constant.value)?;
+                self.constant_type(constant, &value)?
+            };
+            if ty.is_reference() {
+                let found = self.check_expr(&constant.value)?;
+                return Err(mismatch(&ty, &found, constant.value.span));
+            }
+            self.define_var(name, ty, false, constant.span);
         }
         Ok(())
     }
 
+    /// The type of a constant that is a plain value or a string.
     fn constant_type(&self, constant: &ConstantDecl, value: &Value) -> Result<Type, TypeError> {
         let found = match value {
             Value::Integer(_) => Type::Purna64,
             Value::Float(_) => Type::Ansha64,
             Value::String(_) => Type::Sutra,
             Value::Bool(_) => Type::Dvaidha,
-            _ => unreachable!("constants are plain values and texts"),
+            _ => unreachable!("the value holds no others"),
         };
         let Some(ann) = &constant.type_ann else { return Ok(found) };
         let expected = self.declared_type(ann, constant.span)?;
@@ -1022,6 +1029,19 @@ impl TypeChecker {
         }
     }
 
+    /// Checks the first value of a variable or constant against its declared
+    /// type, and returns the type that it then has.
+    fn type_of_first_value(&mut self, ann: Option<&TypeAnnotation>, init: &Expr, span: Span) -> Result<Type, TypeError> {
+        let Some(ann) = ann else { return self.check_expr(init) };
+        let expected = self.declared_type(ann, span)?;
+        let found = self.check_expr_as(init, &expected)?;
+        let known = named_elements(expected, &found);
+        if !self.accepts(&known, &found) {
+            return Err(mismatch(&known, &found, init.span));
+        }
+        Ok(known)
+    }
+
     fn check_statement(&mut self, stmt: &Statement) -> Result<(), TypeError> {
         match stmt {
             Statement::VarDecl {
@@ -1031,18 +1051,7 @@ impl TypeChecker {
                 init,
                 span,
             } => {
-                let final_ty = if let Some(ann) = type_ann {
-                    let expected_ty = self.declared_type(ann, *span)?;
-                    let found = self.check_expr_as(init, &expected_ty)?;
-                    let known = named_elements(expected_ty, &found);
-                    if !self.accepts(&known, &found) {
-                        return Err(mismatch(&known, &found, init.span));
-                    }
-                    known
-                } else {
-                    self.check_expr(init)?
-                };
-
+                let final_ty = self.type_of_first_value(type_ann.as_ref(), init, *span)?;
                 self.define_var(name.clone(), final_ty, *is_mut, *span);
                 Ok(())
             }
