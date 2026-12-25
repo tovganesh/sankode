@@ -938,15 +938,7 @@ impl<'a> Checker<'a> {
                     self.change_part(var, loans, span)?;
                 }
             }
-            ("सूची_सृज", [size, item]) => {
-                self.look_at(size)?;
-                if *self.program.type_of(item) == Type::Sutra {
-                    self.look_at(item)?;
-                } else {
-                    self.take(item)?;
-                }
-            }
-            // The others only look at their arguments.
+            // The others only look at their arguments, or copy them.
             _ => {
                 for arg in args {
                     self.look_at(arg)?;

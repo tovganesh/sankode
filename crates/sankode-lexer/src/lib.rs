@@ -40,6 +40,12 @@ pub fn is_devanagari_ident_continue(c: char) -> bool {
         || is_devanagari_digit(c)
 }
 
+/// The zero width joiner and non-joiner choose how a conjunct is drawn, and not
+/// which letters it has. Names that differ only in them are the same name.
+fn is_joiner(c: char) -> bool {
+    c == '\u{200D}' || c == '\u{200C}'
+}
+
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a str) -> Self {
         let source_clean = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -365,6 +371,8 @@ impl<'a> Lexer<'a> {
                         while let Some(ch) = self.peek() {
                             if is_devanagari_ident_continue(ch) || ch.is_alphanumeric() {
                                 ident.push(self.advance().unwrap());
+                            } else if is_joiner(ch) {
+                                self.advance();
                             } else {
                                 break;
                             }
@@ -436,5 +444,28 @@ mod tests {
         assert_eq!(tokens[15].kind, TokenKind::Danda);
         assert_eq!(tokens[16].kind, TokenKind::Iti);
         assert_eq!(tokens[17].kind, TokenKind::Eof);
+    }
+
+    fn kinds(code: &str) -> Vec<TokenKind> {
+        Lexer::new(code).tokenize().expect("tokens").into_iter().map(|token| token.kind).collect()
+    }
+
+    /// Zero width joiners only change how letters are drawn.
+    #[test]
+    fn joiners_do_not_change_names() {
+        for joiner in ['\u{200D}', '\u{200C}'] {
+            let with = |parts: [&str; 2]| kinds(&parts.join(&joiner.to_string()));
+            assert_eq!(with(["रक्", "षा"]), kinds("रक्षा"));
+            assert_eq!(with(["रक्षा", " = १"]), kinds("रक्षा = १"));
+            assert_eq!(with(["क्", "रिया"]), vec![TokenKind::Kriya, TokenKind::Eof]);
+            assert_eq!(with(["\"क्", "ष\""])[0], TokenKind::StringLiteral(format!("क्{}ष", joiner)));
+        }
+    }
+
+    #[test]
+    fn a_joiner_outside_a_name_is_an_error() {
+        for code in ["\u{200D}क", "क + \u{200C}", "१\u{200D}२"] {
+            assert!(matches!(Lexer::new(code).tokenize(), Err(LexError::UnexpectedChar(..))), "{:?}", code);
+        }
     }
 }

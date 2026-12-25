@@ -348,7 +348,7 @@ fn a_constant_must_fit_its_declared_type() {
 #[test]
 fn parts_of_a_constant_that_are_not_calculated_must_fit_too() {
     assert_mismatch(check("स्थिर क = मिथ्या तथा १ == \"अ\"।"));
-    assert_mismatch(check("स्थिर ख = सत्यम् अथवा क + १ == २।\nस्थिर क: पूर्ण८ = १।"));
+    assert_mismatch(check("स्थिर ख = सत्यम् अथवा क + १.५ == २.५।\nस्थिर क: पूर्ण८ = १।"));
     assert_eq!(check("स्थिर क = मिथ्या तथा १ / ० == १।"), Ok(()));
 }
 
@@ -604,4 +604,120 @@ fn only_declared_types_without_references_have_traits() {
     for target in ["नास्ति", "ग", "पूर्ण६४"] {
         assert!(matches!(with(target), Err(TypeError::UndefinedStruct { .. })), "{}", target);
     }
+}
+
+// --- Types that do not exist ---------------------------------------------------
+
+fn assert_unknown_type(source: &str) {
+    match check(source) {
+        Err(TypeError::UndefinedType { name, .. }) => assert_eq!(name, "नास्ति", "{}", source),
+        other => panic!("expected UndefinedType, got {:?} for {}", other, source),
+    }
+}
+
+#[test]
+fn every_type_named_in_a_program_must_exist() {
+    for source in [
+        "क्रिया अ(क: नास्ति)\nइति\n",
+        "क्रिया अ(क: ऋण नास्ति)\nइति\n",
+        "क्रिया अ(क: सूची[सूची[नास्ति]])\nइति\n",
+        "क्रिया अ() -> नास्ति\nयावत् सत्यम्\nइति\nइति\n",
+        "क्रिया अ()\nमान क: सूची[नास्ति] = []।\nइति\n",
+        "मान क: सूची[नास्ति] = []।\n",
+        "संरचना पेटी\nक: नास्ति।\nइति\n",
+        "विकल्प फलम्\nअस्ति(क: नास्ति)।\nइति\n",
+        "गुण ग\nक्रिया अ(स्व, क: नास्ति)।\nइति\n",
+        "संरचना पेटी\nक: पूर्ण६४।\nइति\nविधान पेटी\nक्रिया अ(स्व) -> नास्ति\nयावत् सत्यम्\nइति\nइति\nइति\n",
+        "स्थिर क: नास्ति = १।\n",
+    ] {
+        assert_unknown_type(source);
+    }
+}
+
+#[test]
+fn types_may_be_declared_after_their_use() {
+    let source = "क्रिया अ(क: पेटी, ख: फलम्, ग: मापनीय)\nइति\n\
+                  संरचना पेटी\nशाखाः: सूची[पेटी]।\nफ: फलम्।\nइति\n\
+                  विकल्प फलम्\nअस्ति(क: पेटी)।\nनहि_किमपि।\nइति\n\
+                  गुण मापनीय\nक्रिया आ(स्व, क: मापनीय)।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+#[test]
+fn methods_need_a_type_that_exists() {
+    for target in ["नास्ति", "पूर्ण६४"] {
+        let source = format!("विधान {}\nक्रिया अ(स्व)\nइति\nइति\n", target);
+        assert!(matches!(check(&source), Err(TypeError::UndefinedStruct { .. })), "{}", target);
+    }
+}
+
+// --- Conditions ------------------------------------------------------------------
+
+#[test]
+fn only_booleans_are_conditions() {
+    for word in ["यदि", "यावत्"] {
+        for wrong in ["१", "क", "\"अ\"", "[१]"] {
+            assert_mismatch(check_main(&format!("मान क = ५।\n{} {}\nप्रति।\nइति", word, wrong)));
+        }
+        assert_eq!(check_main(&format!("मान क = ५।\n{} क != ०\nप्रति।\nइति", word)), Ok(()));
+        // What an untyped list holds is checked when the program runs.
+        assert_eq!(check_main(&format!("मान क: सूची = [सत्यम्]।\n{} क[०]\nप्रति।\nइति", word)), Ok(()));
+    }
+}
+
+// --- Smaller number types ----------------------------------------------------------
+
+#[test]
+fn calculations_with_smaller_types_are_wide() {
+    let with = |statement: &str| {
+        check_main(&format!("मान अ: अपू८ = २००।\nमान इ: पूर्ण३२ = -५।\nमान उ = अंश३२(०.१)।\n{}", statement))
+    };
+    for ok in [
+        "मान क: पूर्ण६४ = अ + १००।",
+        "मान क: पूर्ण६४ = १०० - अ।",
+        "मान क: पूर्ण६४ = अ * इ।",
+        "मान क: पूर्ण६४ = अ।",
+        "मान क: पूर्ण६४ = -इ।",
+        "मान क: अंश६४ = उ * २.०।",
+        "मान क: अंश६४ = -उ।",
+        "मान क: अंश६४ = उ।",
+        "मान क: द्वैध = अ > इ तथा अ != इ तथा उ < ०.५।",
+        "मान क: सूत्र = [\"अ\"][अ - अ]।",
+        "मान ग: अपू८ = ०।\nमान क: सूत्र = [\"अ\"][ग]।",
+        "प्रत्येक क मध्ये इ..अ\nमुद्रय(क)।\nइति",
+        "मान क: अपू८ = अपू८(अ + १)।",
+        "मान क: अपू६४ = अपू६४(अ)।",
+        "मान क: पूर्ण६४ = पूर्ण६४(अ)।",
+        "मान क: अंश६४ = अंश६४(उ)।",
+        "मान र = ऋण अ।\nमान क: पूर्ण६४ = र।",
+    ] {
+        assert_eq!(with(ok), Ok(()), "{}", ok);
+    }
+    for wrong in [
+        "मान क: अपू८ = अ + १।",
+        "मान क: अपू८ = इ।",
+        "मान क: पूर्ण३२ = अ।",
+        "मान क: अंश३२ = उ * २.०।",
+        "मान क = अ + उ।",
+        "मान क = अपू८(१.५)।",
+        "मान क = अंश३२(अ)।",
+        "मान क = अ == उ।",
+    ] {
+        assert_mismatch(with(wrong));
+    }
+}
+
+#[test]
+fn a_literal_must_fit_the_type_it_is_converted_to() {
+    assert!(matches!(check_main("मुद्रय(अपू८(२५६))।"), Err(TypeError::LiteralOutOfRange { .. })));
+    assert!(matches!(check_main("मुद्रय(पूर्ण८(-१२९))।"), Err(TypeError::LiteralOutOfRange { .. })));
+    assert_eq!(check_main("मुद्रय(अपू८(२५५), पूर्ण८(-१२८))।"), Ok(()));
+}
+
+#[test]
+fn a_list_or_reference_does_not_change_the_size_of_its_numbers() {
+    // Otherwise a large number could be written where a small one is promised.
+    let with = |body: &str| check(&format!("क्रिया अ(क: चलऋण सूची[पूर्ण६४])\nक[०] = ३००।\nइति\nक्रिया आ(क: चलऋण पूर्ण६४)\nइति\nक्रिया मुख्य()\n{}\nइति\n", body));
+    assert_mismatch(with("मान विकार्य ख: सूची[अपू८] = [१]।\nअ(चलऋण ख)।"));
+    assert_mismatch(with("मान विकार्य ख: अपू८ = १।\nआ(चलऋण ख)।"));
 }

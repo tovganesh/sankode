@@ -619,3 +619,8 @@ fn a_call_through_a_trait_does_what_any_type_with_it_does() {
         }
     }
 }
+
+#[test]
+fn a_new_list_copies_its_first_value() {
+    accepts("मान विकार्य अ = [१]।\nमान आ = सूची_सृज(२, अ)।\nसूची_संयोजय(अ, २)।\nमुद्रय(अ, आ)।");
+}

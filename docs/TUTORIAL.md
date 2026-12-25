@@ -40,6 +40,8 @@ Sankode is built on four design principles:
 
 You can write Sankode using any standard Devanagari keyboard (InScript or Google Input Tools). Additionally, Sankode includes **`sankode-ime`**, a phonetic transliterator similar to ITRANS:
 
+Some keyboards and web pages add zero-width joiners (ZWJ and ZWNJ), which only change how a conjunct is drawn. Sankode ignores them inside names and keywords, so both spellings are the same name. In a string they are kept.
+
 ### Quick Transliteration Reference:
 
 | Roman Input | Devanagari Output | Meaning / Role |
@@ -119,14 +121,25 @@ Sankode is strongly and statically typed:
 | प्रकारः (Type) | विवरणम् (Description) | उदाहरणम् (Example) |
 |---|---|---|
 | `पूर्ण६४` | 64-bit signed integer | `४२`, `-१००`, `०` |
-| `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२` | Smaller signed integers (no arithmetic yet) | `मान क: पूर्ण३२ = ४२।` |
-| `अपू८`, `अपू१६`, `अपू३२`, `अपू६४` | Unsigned integers (no arithmetic yet) | `मान र: अपू८ = २५५।` |
+| `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२` | Smaller signed integers | `मान क: पूर्ण३२ = ४२।` |
+| `अपू८`, `अपू१६`, `अपू३२`, `अपू६४` | Unsigned integers | `मान र: अपू८ = २५५।` |
 | `अंश६४` | 64-bit IEEE-754 floating point | `३.१४१५९`, `-०.५`, `१०.०` |
+| `अंश३२` | 32-bit IEEE-754 floating point | `मान त = अंश३२(०.१)।` |
 | `सूत्र` | UTF-8 String literal | `"नमस्ते जगत्"`, `"सङ्कोडः"` |
 | `द्वैध` | Boolean (`सत्यम्` or `मिथ्या`) | `सत्यम्` (true), `मिथ्या` (false) |
 | `रिक्त` | Unit type (equivalent to Rust `()`) | Return type of void functions |
 
 An integer literal is `पूर्ण६४` unless another integer type is expected, and it must fit that type: `मान र: अपू८ = २५६।` is an error. `अपू६४` holds values only up to the largest `पूर्ण६४`.
+
+The smaller number types are for storing values. Calculations with them give a `पूर्ण६४`, or an `अंश६४` for `अंश३२`, and a smaller value can be used wherever one of these is needed. To go back, use the name of the type as a function. If the integer does not fit, the program stops with an error. `अंश३२` rounds to the nearest value it can hold:
+
+```sankode
+मान विकार्य र: अपू८ = २००।
+मान योगः = र + १००।      ॥ पूर्ण६४: ३०० ॥
+र = अपू८(र + ५५)।        ॥ २५५ ॥
+॥ र = र + १।        <-- प्रकारदोषः! पूर्ण६४ अपू८ न भवति ॥
+॥ र = अपू८(र + १)।  <-- अतिप्रवाहः! '२५६' न माति ॥
+```
 
 ---
 
@@ -211,6 +224,8 @@ If a function does not return a value, its return type is `रिक्त`:
     मुद्रय("सामान्यम्")।
 इति
 ```
+
+A condition must be a `द्वैध`. A number is not one, so write `यदि अङ्क != ०` and not `यदि अङ्क`.
 
 The conditions are tried in order, and only the first branch that holds runs. There may be any number of `अन्यथायदि` branches, and one `इति` closes them all.
 
@@ -481,11 +496,9 @@ The name of the `गुण` can then be used wherever a type is written, and sta
 
 Sankode has a simplified ownership check inspired by Rust. It finds common mistakes at compile time, such as using a value after it has been moved.
 
-> **Note:** This check is not a guarantee of memory safety. Two gaps are known:
-> - A value read from a `सूची` whose element type is not known is not followed. Name the type, as in `सूची[पूर्ण६४]`, to have it checked.
-> - `सूची_सृज(३, [०])` puts the same inner list in all three places, and does not copy it.
+> **Note:** This check is not a guarantee of memory safety. One gap is known: a value read from a `सूची` whose element type is not known is not followed. Name the type, as in `सूची[पूर्ण६४]`, to have it checked.
 >
-> Neither leads to a memory error at present, because both the interpreter and native binaries count references, and free a value only when nothing holds it any more.
+> It does not lead to a memory error at present, because both the interpreter and native binaries count references, and free a value only when nothing holds it any more.
 
 ### 9.1 Move Semantics (स्वामित्व-हस्तान्तरणम्)
 Assigning a non-copy value or passing it to another function transfers ownership:
@@ -702,7 +715,7 @@ To let a function change a list, pass it as `चलऋण`:
 ```
 
 #### सूची-सम्बद्धाः क्रियाः (List Built-in Procedures)
-- `सूची_सृज(आकार: पूर्ण६४, प्रारम्भिक_मान: T) -> सूची`: Allocates a list of given length filled with an initial element.
+- `सूची_सृज(आकार: पूर्ण६४, प्रारम्भिक_मान: T) -> सूची`: Allocates a list of given length filled with an initial element. Each place gets its own copy, so `सूची_सृज(३, [०])` holds three separate lists.
 - `सूची_दैर्घ्यम्(सू: सूची) -> पूर्ण६४`: Returns the count of elements in the list.
 - `सूची_संयोजय(सू: सूची, मान: T) -> रिक्त`: Appends an element to the end of the list.
 - `सूची_संयोग(सू: सूची, विभाजक: सूत्र) -> सूत्र`: Joins elements of a list into a single delimited string.
@@ -739,6 +752,7 @@ For loss calculation, probabilities, and normalizations:
 - `वर्गमूल(क्ष: अंश६४) -> अंश६४`: Square root (sqrt(x)).
 - `पूर्णाङ्क(क्ष: अंश६४) -> पूर्ण६४`: Casts float (`अंश६४`) to integer (`पूर्ण६४`).
 - `अंशाङ्क(क्ष: पूर्ण६४) -> अंश६४`: Casts integer (`पूर्ण६४`) to float (`अंश६४`).
+- `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२`, `पूर्ण६४`, `अपू८`, `अपू१६`, `अपू३२`, `अपू६४`, `अंश३२`, `अंश६४`: Convert a number to the type of that name (section ४).
 
 ### १२.४ बृहद्-भाषा-प्रतिरूपम् (Building an LLM from Scratch: Abhijnanasakuntalam)
 

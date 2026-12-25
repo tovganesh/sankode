@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use sankode_core::{ast::*, Span};
+use sankode_core::{ast::*, integer_range, Span};
 use sankode_eval::{constant_values, ConstantError, Value};
 use thiserror::Error;
 
@@ -253,6 +253,11 @@ fn is_literal(expr: &Expr) -> bool {
     )
 }
 
+/// Whether this built-in converts to the number type it is named after.
+fn is_conversion(callee: &str) -> bool {
+    integer_range(callee).is_some() || matches!(callee, "अंश३२" | "अंश६४")
+}
+
 /// Whether the value is always a number, a boolean or nothing. Types cannot
 /// tell, because a value from an untyped list may be used as any type.
 fn is_uncounted(expr: &Expr) -> bool {
@@ -262,6 +267,7 @@ fn is_uncounted(expr: &Expr) -> bool {
         ExprKind::Binary { op: BinaryOp::Add, left, right } => is_uncounted(left) && is_uncounted(right),
         ExprKind::Binary { .. } => true,
         ExprKind::Choice { fields, .. } => fields.is_empty(),
+        ExprKind::Call { callee, .. } if is_conversion(callee) => true,
         ExprKind::Call { callee, .. } => matches!(
             callee.as_str(),
             "मुद्रय" | "अंशाङ्क" | "पूर्णाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम"
@@ -1144,6 +1150,19 @@ int main(int argc, char** argv) {{
                     (UnaryOp::Neg, _) => from_runtime(kind, format!("snk_neg({})", inner.boxed())),
                 }
             }
+            ExprKind::Call { callee, args } if is_conversion(callee) && args.len() == 1 => {
+                let value = self.gen_use(&args[0], Use::Look, pre)?;
+                let Some((low, high)) = integer_range(callee) else {
+                    let number = if value.kind == Kind::Float { value.code } else { format!("snk_checked_float({})", value.boxed()) };
+                    let code = if callee == "अंश३२" { format!("((double)(float){})", number) } else { number };
+                    return new_value(Kind::Float, code);
+                };
+                let number = if value.kind == Kind::Int { value.code } else { format!("snk_checked_int({})", value.boxed()) };
+                if (low, high) == (i64::MIN, i64::MAX) {
+                    return new_value(Kind::Int, number);
+                }
+                new_value(Kind::Int, format!("snk_fit({}, {}, {}, {})", number, c_int(low), c_int(high), c_string(callee)))
+            }
             ExprKind::Call { callee, args } => {
                 // The same names, and only those, as the interpreter's built-ins.
                 let builtin = match callee.as_str() {
@@ -1786,11 +1805,10 @@ static inline SnkValue snk_choice_of(int32_t tag, int32_t count, const SnkValue*
 }
 static inline SnkValue snk_choice_value(SnkValue v, int32_t i) { return ((SnkValue*)(void*)((SnkStruct*)v.as.ptr + 1))[i]; }
 
-/* Conditions: only booleans and integers can be true */
+/* Conditions */
 static inline bool snk_to_bool(SnkValue v) {
-    if (v.type == SNK_BOOL) return v.as.b;
-    if (v.type == SNK_INT) return v.as.i != 0;
-    return false;
+    if (v.type != SNK_BOOL) snk_type_error("द्वैधम् अपेक्षितम् (Expected a boolean)");
+    return v.as.b;
 }
 
 /* Text building; numbers are written with Devanagari digits */
@@ -2014,6 +2032,19 @@ static inline int64_t snk_checked_int(SnkValue a) {
     if (a.type != SNK_INT) snk_type_error("पूर्ण६४ अपेक्षितम्");
     return a.as.i;
 }
+static inline double snk_checked_float(SnkValue a) {
+    if (a.type != SNK_FLOAT) snk_type_error("अंश६४ अपेक्षितम्");
+    return a.as.f;
+}
+/* Conversion to a smaller integer type */
+static inline int64_t snk_fit(int64_t i, int64_t low, int64_t high, const char* type) {
+    if (i < low || i > high) {
+        SnkBuf digits = {0};
+        snk_buf_value(&digits, snk_val_int(i));
+        snk_fail("अतिप्रवाहः (Integer overflow): '%s' '%s' प्रकारे न माति (does not fit)", digits.s, type);
+    }
+    return i;
+}
 static inline SnkValue snk_not(SnkValue a) {
     if (a.type == SNK_BOOL) return snk_val_bool(!a.as.b);
     snk_type_error("अमान्या एकपदीय-क्रिया");
@@ -2069,10 +2100,36 @@ static inline SnkValue snk_list_of(int64_t count, const SnkValue* values) {
     return snk_val_list(l);
 }
 
+/* The lists and structures being copied, from the innermost outwards */
+typedef struct SnkAround { const void* place; const struct SnkAround* next; } SnkAround;
+
+static inline bool snk_is_struct(SnkValue v); /* and not a choice */
+
+/* A copy that shares no list and no structure with v. Nothing can change a
+   choice, so it can be shared. */
+static SnkValue snk_copy(SnkValue v, const SnkAround* outer) {
+    bool is_struct = snk_is_struct(v);
+    if (v.type != SNK_LIST && !is_struct) return snk_keep(v);
+    for (const SnkAround* a = outer; a; a = a->next)
+        if (a->place == v.as.ptr) snk_type_error("स्वयं धारयन्ती सूची न प्रतिलिप्यते (A list that contains itself cannot be copied)");
+    SnkAround around = { v.as.ptr, outer };
+    if (is_struct) {
+        const SnkStruct* st = (const SnkStruct*)v.as.ptr;
+        SnkValue made = snk_choice_of(st->tag, st->field_count, (const SnkValue*)(const void*)(st + 1));
+        SnkValue* fields = (SnkValue*)(void*)((SnkStruct*)made.as.ptr + 1);
+        for (int32_t i = 0; i < st->field_count; i++) fields[i] = snk_copy(fields[i], &around);
+        return made;
+    }
+    SnkList* made = snk_alloc_list(v.as.list->len);
+    for (int64_t i = 0; i < v.as.list->len; i++) made->items[i] = snk_copy(v.as.list->items[i], &around);
+    made->len = v.as.list->len;
+    return snk_val_list(made);
+}
+
 static inline SnkValue snk_list_create(SnkValue len_val, SnkValue def_val) {
     if (len_val.type != SNK_INT || len_val.as.i < 0) snk_type_error("आकारः पूर्ण६४ भवेत्");
     SnkList* l = snk_alloc_list(len_val.as.i);
-    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = snk_keep(def_val);
+    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = snk_copy(def_val, NULL);
     l->len = len_val.as.i;
     return snk_val_list(l);
 }

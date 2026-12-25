@@ -29,6 +29,8 @@ pub enum TypeError {
     CannotMutateImmutable { name: String, span: Span },
     #[error("अज्ञाता संरचना (Undefined struct) '{name}' at {span}")]
     UndefinedStruct { name: String, span: Span },
+    #[error("अज्ञातः प्रकारः (Unknown type) '{name}' at {span}")]
+    UndefinedType { name: String, span: Span },
     #[error("अज्ञातं क्षेत्रम् (Undefined field) '{field}' in struct '{struct_name}' at {span}")]
     UndefinedField { struct_name: String, field: String, span: Span },
     #[error("अज्ञाता विधिः (Undefined method) '{method}' for struct '{struct_name}' at {span}")]
@@ -217,6 +219,11 @@ fn referent(ty: Type) -> Type {
         Type::Reference(inner) | Type::MutReference(inner) => *inner,
         other => other,
     }
+}
+
+/// Whether `expected` is the type for calculations with the smaller type `actual`.
+fn widens(expected: &Type, actual: &Type) -> bool {
+    expected != actual && *expected == actual.clone().widened()
 }
 
 /// The value of an integer literal, with its sign if it has one.
@@ -472,6 +479,26 @@ impl TypeChecker {
                 span: Span::default(),
             },
         );
+        // Conversions, which check that the value fits
+        for ty in [
+            Type::Purna8,
+            Type::Purna16,
+            Type::Purna32,
+            Type::Purna64,
+            Type::Apu8,
+            Type::Apu16,
+            Type::Apu32,
+            Type::Apu64,
+            Type::Ansha32,
+            Type::Ansha64,
+        ] {
+            let signature = FuncSignature {
+                params: vec![ty.clone().widened()],
+                return_type: ty.clone(),
+                span: Span::default(),
+            };
+            functions.insert(ty.to_string(), signature);
+        }
 
         Self {
             builtins: functions.keys().cloned().collect(),
@@ -506,6 +533,21 @@ impl TypeChecker {
         annotated_type(ann, &self.enums, &self.traits)
     }
 
+    /// The type an annotation in the program stands for. It must exist.
+    fn declared_type(&self, ann: &TypeAnnotation, span: Span) -> Result<Type, TypeError> {
+        let ty = self.annotated_type(ann);
+        let mut part = &ty;
+        while let Type::Reference(inner) | Type::MutReference(inner) | Type::Soochi(inner) = part {
+            part = inner;
+        }
+        match part {
+            Type::Struct(name) if !self.structs.contains_key(name) => {
+                Err(TypeError::UndefinedType { name: name.clone(), span })
+            }
+            _ => Ok(ty),
+        }
+    }
+
     /// Whether a value of type `actual` may be used where `expected` is needed.
     fn accepts(&self, expected: &Type, actual: &Type) -> bool {
         if expected == actual {
@@ -519,14 +561,14 @@ impl TypeChecker {
             (Type::SoochiAny, Type::Soochi(element)) => !holds_references(element, &self.structs, &self.enums),
             (Type::Soochi(_), Type::SoochiAny) => true,
             // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
-            (Type::Reference(a), Type::Reference(b)) | (Type::MutReference(a), Type::MutReference(b)) => {
-                self.accepts(a, b)
-            }
+            (Type::Reference(a), Type::Reference(b)) => self.accepts(a, b),
+            // A value written through the reference must fit in the smaller type.
+            (Type::MutReference(a), Type::MutReference(b)) => self.accepts(a, b) && !widens(a, b),
             // The value is borrowed for this use.
             (Type::Reference(a), b) => a.as_ref() == b || self.has_trait(b, a),
             // Only plain values and strings are copied out of a reference.
-            (a, Type::Reference(b)) => a == b.as_ref() && (a.is_copy() || *a == Type::Sutra),
-            _ => self.has_trait(actual, expected),
+            (a, Type::Reference(b)) => (a == b.as_ref() && (a.is_copy() || *a == Type::Sutra)) || widens(a, b),
+            _ => widens(expected, actual) || self.has_trait(actual, expected),
         }
     }
 
@@ -547,12 +589,17 @@ impl TypeChecker {
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
-        // Pass 1: collect enums and traits, by name first because types may use any of them, then structs
+        // Pass 1: collect enums, traits and structs, by name first because types may use any of them
         for item in &program.items {
             match item {
                 TopLevelItem::Enum(declared) => {
                     let info = EnumInfo { is_plain: declared.is_plain(), choices: Vec::new() };
                     self.enums.insert(declared.name.clone(), info);
+                }
+                TopLevelItem::Struct(declared) => {
+                    let name = declared.name.clone();
+                    let info = StructInfo { name: name.clone(), fields: HashMap::new(), field_order: Vec::new(), span: declared.span };
+                    self.structs.insert(name, info);
                 }
                 TopLevelItem::Trait(declared) => {
                     self.traits.insert(declared.name.clone());
@@ -563,10 +610,10 @@ impl TypeChecker {
         for item in &program.items {
             if let TopLevelItem::Enum(declared) = item {
                 let choices = declared.choices.iter().map(|choice| {
-                    let fields = choice.fields.iter().map(|field| (field.name.clone(), self.annotated_type(&field.type_ann)));
-                    (choice.name.clone(), fields.collect())
+                    let fields = choice.fields.iter().map(|field| Ok((field.name.clone(), self.declared_type(&field.type_ann, field.span)?)));
+                    Ok((choice.name.clone(), fields.collect::<Result<_, TypeError>>()?))
                 });
-                let choices = choices.collect();
+                let choices = choices.collect::<Result<_, TypeError>>()?;
                 self.enums.get_mut(&declared.name).expect("inserted above").choices = choices;
             }
         }
@@ -575,7 +622,7 @@ impl TypeChecker {
                 let mut fields = HashMap::new();
                 let mut field_order = Vec::new();
                 for f in &s.fields {
-                    let f_ty = self.annotated_type(&f.type_ann);
+                    let f_ty = self.declared_type(&f.type_ann, f.span)?;
                     fields.insert(f.name.clone(), f_ty);
                     field_order.push(f.name.clone());
                 }
@@ -598,13 +645,9 @@ impl TypeChecker {
                     let params = func
                         .params
                         .iter()
-                        .map(|p| self.annotated_type(&p.type_ann))
-                        .collect();
-                    let return_type = func
-                        .return_type
-                        .as_ref()
-                        .map(|ann| self.annotated_type(ann))
-                        .unwrap_or(Type::Rikta);
+                        .map(|p| self.declared_type(&p.type_ann, p.span))
+                        .collect::<Result<_, _>>()?;
+                    let return_type = self.return_type(func)?;
 
                     self.functions.insert(
                         func.name.clone(),
@@ -617,16 +660,16 @@ impl TypeChecker {
                 }
                 TopLevelItem::Trait(declared) => {
                     for method in &declared.methods {
-                        let signature = self.method_signature(&declared.name, &method.declared);
+                        let signature = self.method_signature(&declared.name, &method.declared)?;
                         self.methods.insert((declared.name.clone(), method.declared.name.clone()), signature);
                     }
                 }
                 TopLevelItem::Impl(imp) => {
-                    if self.traits.contains(&imp.target) {
+                    if !self.structs.contains_key(&imp.target) && !self.enums.contains_key(&imp.target) {
                         return Err(TypeError::UndefinedStruct { name: imp.target.clone(), span: imp.span });
                     }
                     for method in imp.all_methods() {
-                        let signature = self.method_signature(&imp.target, method);
+                        let signature = self.method_signature(&imp.target, method)?;
                         if self.methods.insert((imp.target.clone(), method.name.clone()), signature).is_some() {
                             let span = if imp.methods.iter().any(|own| own.name == method.name) { method.span } else { imp.span };
                             return Err(TypeError::MethodTwice { target: imp.target.clone(), method: method.name.clone(), span });
@@ -669,28 +712,29 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn method_signature(&self, target: &str, method: &FunctionDecl) -> FuncSignature {
+    fn return_type(&self, func: &FunctionDecl) -> Result<Type, TypeError> {
+        func.return_type.as_ref().map_or(Ok(Type::Rikta), |ann| self.declared_type(ann, func.span))
+    }
+
+    fn method_signature(&self, target: &str, method: &FunctionDecl) -> Result<FuncSignature, TypeError> {
         let self_ty = self.annotated_type(&TypeAnnotation::Simple(target.to_string()));
         let params = method.params.iter().map(|param| match &param.type_ann {
-            TypeAnnotation::Reference(_) if param.name == "स्व" => Type::Reference(Box::new(self_ty.clone())),
-            TypeAnnotation::MutReference(_) if param.name == "स्व" => Type::MutReference(Box::new(self_ty.clone())),
-            _ if param.name == "स्व" => self_ty.clone(),
-            ann => self.annotated_type(ann),
+            TypeAnnotation::Reference(_) if param.name == "स्व" => Ok(Type::Reference(Box::new(self_ty.clone()))),
+            TypeAnnotation::MutReference(_) if param.name == "स्व" => Ok(Type::MutReference(Box::new(self_ty.clone()))),
+            _ if param.name == "स्व" => Ok(self_ty.clone()),
+            ann => self.declared_type(ann, param.span),
         });
-        FuncSignature {
-            params: params.collect(),
-            return_type: method.return_type.as_ref().map_or(Type::Rikta, |ann| self.annotated_type(ann)),
+        Ok(FuncSignature {
+            params: params.collect::<Result<_, _>>()?,
+            return_type: self.return_type(method)?,
             span: method.span,
-        }
+        })
     }
 
     /// Checks that a विधान of a trait gives its type what the trait promises.
     fn check_trait_of(&mut self, imp: &ImplBlock, program: &Program) -> Result<(), TypeError> {
         let Some(of) = &imp.of else { return Ok(()) };
         let (target, span) = (&imp.target, imp.span);
-        if !self.structs.contains_key(target) && !self.enums.contains_key(target) {
-            return Err(TypeError::UndefinedStruct { name: target.clone(), span });
-        }
         let target_ty = self.annotated_type(&TypeAnnotation::Simple(target.clone()));
         if holds_references(&target_ty, &self.structs, &self.enums) {
             return Err(TypeError::TraitWithReferences { target: target.clone(), span });
@@ -756,7 +800,7 @@ impl TypeChecker {
             _ => unreachable!("constants are plain values and texts"),
         };
         let Some(ann) = &constant.type_ann else { return Ok(found) };
-        let expected = self.annotated_type(ann);
+        let expected = self.declared_type(ann, constant.span)?;
         let span = constant.value.span;
         match value {
             Value::Integer(value) if expected.integer_range().is_some() => {
@@ -822,11 +866,7 @@ impl TypeChecker {
 
     fn check_function(&mut self, func: &FunctionDecl) -> Result<(), TypeError> {
         self.enter_scope();
-        let ret_ty = func
-            .return_type
-            .as_ref()
-            .map(|ann| self.annotated_type(ann))
-            .unwrap_or(Type::Rikta);
+        let ret_ty = self.return_type(func)?;
         self.current_return_type = ret_ty.clone();
 
         for param in &func.params {
@@ -916,6 +956,29 @@ impl TypeChecker {
         Ok(found)
     }
 
+    fn expect_boolean(&mut self, expr: &Expr) -> Result<(), TypeError> {
+        match self.check_expr(expr)? {
+            Type::Dvaidha | Type::Unknown => Ok(()),
+            found => Err(TypeError::Mismatch {
+                expected: "द्वैध (Boolean)".to_string(),
+                found: found.to_string(),
+                span: expr.span,
+            }),
+        }
+    }
+
+    fn expect_index(&mut self, index: &Expr) -> Result<(), TypeError> {
+        match self.check_expr(index)? {
+            Type::Unknown => Ok(()),
+            ty if ty.is_integer() => Ok(()),
+            found => Err(TypeError::Mismatch {
+                expected: "पूर्ण६४ (Integer index)".to_string(),
+                found: found.to_string(),
+                span: index.span,
+            }),
+        }
+    }
+
     fn check_statement(&mut self, stmt: &Statement) -> Result<(), TypeError> {
         match stmt {
             Statement::VarDecl {
@@ -926,7 +989,7 @@ impl TypeChecker {
                 span,
             } => {
                 let final_ty = if let Some(ann) = type_ann {
-                    let expected_ty = self.annotated_type(ann);
+                    let expected_ty = self.declared_type(ann, *span)?;
                     self.expect_type(init, &expected_ty)?;
                     expected_ty
                 } else {
@@ -1028,14 +1091,7 @@ impl TypeChecker {
                 else_branch,
                 ..
             } => {
-                let cond_ty = self.check_expr(condition)?;
-                if cond_ty != Type::Dvaidha && cond_ty != Type::Purna64 && cond_ty != Type::Unknown {
-                    return Err(TypeError::Mismatch {
-                        expected: "द्वैध (Boolean)".to_string(),
-                        found: cond_ty.to_string(),
-                        span: condition.span,
-                    });
-                }
+                self.expect_boolean(condition)?;
 
                 self.enter_scope();
                 for s in then_branch {
@@ -1056,14 +1112,7 @@ impl TypeChecker {
             Statement::While {
                 condition, body, ..
             } => {
-                let cond_ty = self.check_expr(condition)?;
-                if cond_ty != Type::Dvaidha && cond_ty != Type::Purna64 && cond_ty != Type::Unknown {
-                    return Err(TypeError::Mismatch {
-                        expected: "द्वैध (Boolean)".to_string(),
-                        found: cond_ty.to_string(),
-                        span: condition.span,
-                    });
-                }
+                self.expect_boolean(condition)?;
 
                 self.enter_scope();
                 for s in body {
@@ -1129,14 +1178,7 @@ impl TypeChecker {
             } => {
                 let target_ty = referent(self.check_expr(target)?);
                 self.require_mutable(target)?;
-                let idx_ty = self.check_expr(index)?;
-                if idx_ty != Type::Purna64 && idx_ty != Type::Unknown {
-                    return Err(TypeError::Mismatch {
-                        expected: "पूर्ण६४ (Integer index)".to_string(),
-                        found: idx_ty.to_string(),
-                        span: index.span,
-                    });
-                }
+                self.expect_index(index)?;
                 match target_ty {
                     Type::Soochi(elem_ty) => {
                         self.expect_type(value, &elem_ty)?;
@@ -1249,14 +1291,7 @@ impl TypeChecker {
             }
             ExprKind::Index { target, index } => {
                 let target_ty = referent(self.check_expr(target)?);
-                let idx_ty = self.check_expr(index)?;
-                if idx_ty != Type::Purna64 && idx_ty != Type::Unknown {
-                    return Err(TypeError::Mismatch {
-                        expected: "पूर्ण६४ (Integer index)".to_string(),
-                        found: idx_ty.to_string(),
-                        span: index.span,
-                    });
-                }
+                self.expect_index(index)?;
                 match target_ty {
                     Type::Soochi(elem_ty) => Ok(*elem_ty),
                     Type::SoochiAny => Ok(Type::Unknown),
@@ -1281,8 +1316,9 @@ impl TypeChecker {
                 let inner_ty = self.check_expr(inner)?;
                 match op {
                     UnaryOp::Neg => {
-                        if inner_ty == Type::Purna64 || inner_ty == Type::Ansha64 {
-                            Ok(inner_ty)
+                        let wide = inner_ty.clone().widened();
+                        if wide == Type::Purna64 || wide == Type::Ansha64 {
+                            Ok(wide)
                         } else {
                             Err(TypeError::Mismatch {
                                 expected: "संख्या (Number)".to_string(),
@@ -1312,16 +1348,8 @@ impl TypeChecker {
                 Ok(Type::borrowed(inner_ty, *is_mut))
             }
             ExprKind::Binary { left, op: BinaryOp::And | BinaryOp::Or, right } => {
-                for operand in [left, right] {
-                    let ty = self.check_expr(operand)?;
-                    if ty != Type::Dvaidha && ty != Type::Unknown {
-                        return Err(TypeError::Mismatch {
-                            expected: "द्वैध (Boolean)".to_string(),
-                            found: ty.to_string(),
-                            span: operand.span,
-                        });
-                    }
-                }
+                self.expect_boolean(left)?;
+                self.expect_boolean(right)?;
                 Ok(Type::Dvaidha)
             }
             ExprKind::Binary { left, op, right } => {
@@ -1338,14 +1366,12 @@ impl TypeChecker {
                     l_ty = self.check_expr_as(left, &r_ty)?;
                 }
 
+                let (l_wide, r_wide) = (l_ty.clone().widened(), r_ty.clone().widened());
+                let same_numbers = l_wide == r_wide && (l_wide == Type::Purna64 || l_wide == Type::Ansha64);
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        if (l_ty == r_ty && (l_ty == Type::Purna64 || l_ty == Type::Ansha64))
-                            || l_ty == Type::Unknown
-                            || r_ty == Type::Unknown
-                        {
-                            let res = if l_ty != Type::Unknown { l_ty } else { r_ty };
-                            Ok(res)
+                        if same_numbers || l_ty == Type::Unknown || r_ty == Type::Unknown {
+                            Ok(if l_ty != Type::Unknown { l_wide } else { r_wide })
                         } else if *op == BinaryOp::Add && (l_ty == Type::Sutra || r_ty == Type::Sutra) {
                             Ok(Type::Sutra)
                         } else {
@@ -1357,7 +1383,7 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
-                        let (l, r) = (referent(l_ty.clone()), referent(r_ty.clone()));
+                        let (l, r) = (referent(l_ty.clone()).widened(), referent(r_ty.clone()).widened());
                         let has_values = |ty: &Type| matches!(ty, Type::Enum { is_plain: false, .. } | Type::Trait(_));
                         if !has_values(&l) && !has_values(&r) && (self.accepts(&l, &r) || self.accepts(&r, &l)) {
                             Ok(Type::Dvaidha)
@@ -1370,10 +1396,7 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                        if (l_ty == r_ty && (l_ty.integer_range().is_some() || l_ty == Type::Ansha64))
-                            || l_ty == Type::Unknown
-                            || r_ty == Type::Unknown
-                        {
+                        if same_numbers || l_ty == Type::Unknown || r_ty == Type::Unknown {
                             Ok(Type::Dvaidha)
                         } else {
                             Err(TypeError::Mismatch {
@@ -1424,6 +1447,10 @@ impl TypeChecker {
                 }
 
                 let is_builtin = self.builtins.contains(callee);
+                // The conversions are the only built-ins that return a smaller type.
+                if let (true, Some(value)) = (is_builtin && sig.return_type.is_integer(), args.first().and_then(integer_literal)) {
+                    require_in_range(value, &sig.return_type, expr.span)?;
+                }
                 for (param_ty, arg_expr) in sig.params.iter().zip(args.iter()) {
                     let arg_ty = self.check_expr_as(arg_expr, param_ty)?;
                     let accepted = if is_builtin {
