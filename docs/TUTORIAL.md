@@ -56,6 +56,7 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `vikalpa` | `विकल्प` | Enum |
 | `parikshya` | `परीक्ष्य` | Match on an enum |
 | `yada` | `यदा` | Branch of a match |
+| `ayata` | `आयात` | Load a module |
 | `madhye` | `मध्ये` | "in" of a for-each loop |
 | `bhanga` | `भङ्ग` | Leave a loop (`break`) |
 | `anuvrtta` | `अनुवृत्त` | Next round of a loop (`continue`) |
@@ -380,6 +381,45 @@ A choice is written with the name of its enum in front, and `परीक्ष�
 - **An enum without any values**, such as `विकल्प दिक्` with `उत्तरा।` and `दक्षिणा।`, is copied like a number, and can be compared with `==` and `!=`. All others have one owner, and are told apart with `परीक्ष्य`.
 - An enum can contain itself, which makes trees and chains possible, and can have methods in a `विधान`.
 - The name of an enum cannot also be the name of a variable, constant or structure. `यदा` has its meaning only in front of a choice, and stays usable as a name.
+
+### 8.5 Modules (`आयात`)
+
+A program can be divided into several files. Each file is a module, and its name is the name of the file. This is `गणितम्.सङ्`:
+
+```sankode
+स्थिर सीमा = १०।
+
+संरचना युग्मम्
+    क: पूर्ण६४।
+    ख: पूर्ण६४।
+इति
+
+क्रिया वर्गः(न: पूर्ण६४) -> पूर्ण६४
+    प्रति न * न।
+इति
+```
+
+`आयात` loads it into another file in the same folder. Everything in it is then used with the name of the module in front:
+
+```sankode
+आयात गणितम्।
+
+क्रिया मुख्य() -> रिक्त
+    मान यु: गणितम्.युग्मम् = गणितम्.युग्मम्(क: २, ख: गणितम्.सीमा)।
+    मुद्रय(गणितम्.वर्गः(यु.ख))।      ॥ १०० ॥
+    मुद्रय(यु)।                       ॥ गणितम्.युग्मम्(क: २, ख: १०) ॥
+इति
+```
+
+- `आयात` lines come first in a file, before anything else.
+- Files can use the same names for different things. A module does not see the names of the program that loads it.
+- A module contains only declarations: functions, structures, enums, constants and `विधान`. It can have a `मुख्य`, which runs only when that file itself is run.
+- A module can load other modules from the same folder, but two modules cannot load each other. A file that needs a module loads it itself, even if another module has already done so.
+- The name of a module cannot also be the name of a variable, constant, structure or enum in the file that loads it.
+- Mistakes in a module are shown with its file, such as `गणितम्.सङ्:3:5`.
+- `sankode` and `sanskript` find modules in the folder of the file they run, and their interactive sessions look in the current folder. Sankode Studio works with one text, and cannot load modules.
+
+[`मण्डल_प्रदर्शनम्.सङ्`](../examples/मण्डल_प्रदर्शनम्.सङ्) is a complete example.
 
 ---
 

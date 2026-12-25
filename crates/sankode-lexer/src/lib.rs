@@ -20,6 +20,7 @@ pub struct Lexer<'a> {
     cursor: usize,
     line: usize,
     column: usize,
+    module: Option<&'static str>,
 }
 
 pub fn is_devanagari_ident_start(c: char) -> bool {
@@ -49,7 +50,14 @@ impl<'a> Lexer<'a> {
             cursor: 0,
             line: 1,
             column: 1,
+            module: None,
         }
+    }
+
+    /// Reads the file of a module, whose name goes into every place.
+    pub fn of_module(mut self, name: &'static str) -> Self {
+        self.module = Some(name);
+        self
     }
 
     fn peek(&self) -> Option<char> {
@@ -82,7 +90,7 @@ impl<'a> Lexer<'a> {
         } else {
             self.source.len()
         };
-        Span::new(start_offset, end_offset, start_line, start_col)
+        Span { module: self.module, ..Span::new(start_offset, end_offset, start_line, start_col) }
     }
 
     fn skip_whitespace(&mut self) {
@@ -101,7 +109,7 @@ impl<'a> Lexer<'a> {
         loop {
             self.skip_whitespace();
             if self.cursor >= self.chars.len() {
-                let span = Span::new(self.source.len(), self.source.len(), self.line, self.column);
+                let span = self.current_span(self.line, self.column, self.source.len());
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     span,

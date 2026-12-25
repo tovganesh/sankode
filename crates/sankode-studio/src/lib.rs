@@ -513,4 +513,13 @@ mod tests {
             assert!(!response.to_lowercase().contains("access-control-allow-origin"));
         }
     }
+
+    #[test]
+    fn modules_cannot_be_loaded_from_the_editor() {
+        // It sends one text, and must not be a way to read files.
+        let code = "आयात गणितम्।\nक्रिया मुख्य() -> रिक्त\nइति";
+        for error in [execute_code_for_studio(code, "sankode").error, execute_code_for_studio(code, "sanskript").error, check_code_for_studio(code).error] {
+            assert!(error.is_some_and(|error| error.contains("The module cannot be loaded here")));
+        }
+    }
 }

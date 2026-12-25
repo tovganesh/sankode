@@ -1515,6 +1515,7 @@ impl TypeChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sankode_core::{BUILTIN_FUNCTIONS, BUILTIN_TYPES};
     use sankode_lexer::Lexer;
     use sankode_parser::Parser;
 
@@ -1667,5 +1668,15 @@ mod tests {
         let program = Parser::new(tokens).parse_program().unwrap();
         let mut tc = TypeChecker::new();
         assert!(tc.check_program(&program).is_ok());
+    }
+
+    /// Modules rely on these lists to tell built-in names from their own.
+    #[test]
+    fn the_lists_of_built_in_names_are_complete() {
+        assert_eq!(TypeChecker::new().builtins, BUILTIN_FUNCTIONS.iter().map(|name| name.to_string()).collect());
+        for name in BUILTIN_TYPES {
+            let ty = Type::from_annotation(&TypeAnnotation::Simple(name.to_string()));
+            assert!(!matches!(ty, Type::Struct(_)), "{}", name);
+        }
     }
 }

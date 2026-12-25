@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 sankode-core = { path = "../sankode-core" }
 sankode-lexer = { path = "../sankode-lexer" }
-sankode-parser = { path = "../sankode-parser" }
+sankode-modules = { path = "../sankode-modules" }
 sankode-semantics = { path = "../sankode-semantics" }
 sankode-borrowck = { path = "../sankode-borrowck" }
 sankode-eval = { path = "../sankode-eval" }

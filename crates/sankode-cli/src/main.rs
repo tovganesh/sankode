@@ -3,10 +3,10 @@ use colored::Colorize;
 use sankode_borrowck::check_ownership;
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
-use sankode_parser::Parser;
+use sankode_modules::Loader;
 use sankode_semantics::TypeChecker;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(ClapParser)]
 #[command(name = "sankode")]
@@ -184,32 +184,16 @@ fn check_file(path: &PathBuf) {
     );
 }
 
+/// Reads a program and its modules, or ends with an error.
+fn load_program(path: &Path) -> sankode_core::Program {
+    sankode_modules::load(path).unwrap_or_else(|e| {
+        eprintln!("{} {}", e.heading().red().bold(), e);
+        std::process::exit(1);
+    })
+}
+
 fn load_and_verify(path: &PathBuf) -> sankode_core::Program {
-    let source = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{} संचिका न प्राप्ता (File error): {}", "दोषः:".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
-
-    let mut lexer = Lexer::new(&source);
-    let tokens = match lexer.tokenize() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{} {}", "पदच्छेदे दोषः (Lexer error):".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
-
-    let mut parser = Parser::new(tokens);
-    let program = match parser.parse_program() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{} {}", "वाक्यरचनादोषः (Parser error):".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
+    let program = load_program(path);
 
     let typed = match TypeChecker::new().check(&program) {
         Ok(typed) => typed,
@@ -242,17 +226,9 @@ fn print_tokens(path: &PathBuf) {
 }
 
 fn print_ast(path: &PathBuf) {
-    let source = fs::read_to_string(path).expect("Failed to read file");
-    let mut lexer = Lexer::new(&source);
-    let tokens = lexer.tokenize().expect("Lexing failed");
-    let mut parser = Parser::new(tokens);
-    match parser.parse_program() {
-        Ok(prog) => {
-            println!("{}", "=== वाक्यवृक्षः (AST) ===".green().bold());
-            println!("{:#?}", prog);
-        }
-        Err(e) => eprintln!("{} {}", "दोषः:".red().bold(), e),
-    }
+    let program = load_program(path);
+    println!("{}", "=== वाक्यवृक्षः (AST) ===".green().bold());
+    println!("{:#?}", program);
 }
 
 fn run_repl() {
@@ -264,6 +240,7 @@ fn run_repl() {
 
     let mut rl = rustyline::DefaultEditor::new().expect("Failed to initialize readline");
     let mut interpreter = Interpreter::new();
+    let mut loader = Loader::new("");
 
     loop {
         let readline = rl.readline("॥ सङ्कोड ॥ > ");
@@ -280,33 +257,28 @@ fn run_repl() {
                 let _ = rl.add_history_entry(line.as_str());
 
                 // Wrap statement in main if needed or evaluate line
-                let is_declaration = matches!(trimmed.split_whitespace().next(), Some("स्थिर" | "विकल्प"));
+                let is_declaration = matches!(trimmed.split_whitespace().next(), Some("स्थिर" | "विकल्प" | "आयात"));
                 let wrapped = if !trimmed.starts_with("क्रिया") && !is_declaration {
                     format!("क्रिया मुख्य() -> रिक्त\n{}\nइति", trimmed)
                 } else {
                     trimmed.to_string()
                 };
 
-                let mut lexer = Lexer::new(&wrapped);
-                match lexer.tokenize() {
-                    Ok(tokens) => {
-                        let mut parser = Parser::new(tokens).with_enums(interpreter.enums.keys().cloned());
-                        match parser.parse_program() {
-                            Ok(prog) => {
-                                interpreter.load_program(&prog);
-                                let result = if is_declaration {
-                                    interpreter.define_constants()
-                                } else {
-                                    interpreter.run_main().map(|_| ())
-                                };
-                                if let Err(e) = result {
-                                    eprintln!("{} {}", "दोषः:".red(), e);
-                                }
+                let before = loader.clone();
+                match loader.read(&wrapped) {
+                    Ok(prog) => {
+                        interpreter.load_program(&prog);
+                        // Modules have constants too.
+                        if let Err(e) = interpreter.define_constants() {
+                            loader = before;
+                            eprintln!("{} {}", "दोषः:".red(), e);
+                        } else if !is_declaration {
+                            if let Err(e) = interpreter.run_main() {
+                                eprintln!("{} {}", "दोषः:".red(), e);
                             }
-                            Err(e) => eprintln!("{} {}", "वाक्यरचनादोषः:".red(), e),
                         }
                     }
-                    Err(e) => eprintln!("{} {}", "पदच्छेदे दोषः:".red(), e),
+                    Err(e) => eprintln!("{} {}", e.heading().red(), e),
                 }
             }
             Err(_) => {

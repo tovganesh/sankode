@@ -27,6 +27,14 @@ pub enum ParseError {
     ConstantNameTaken { name: String, span: Span },
     #[error("विकल्पस्य नाम '{name}' अन्यस्मै न प्रयोज्यम् (The name of an enum cannot be given to anything else) at {span}")]
     EnumNameTaken { name: String, span: Span },
+    #[error("मण्डलस्य नाम '{name}' अन्यस्मै न प्रयोज्यम् (The name of a module cannot be given to anything else) at {span}")]
+    ModuleNameTaken { name: String, span: Span },
+    #[error("मण्डलं '{name}' अत्र न आयातुं शक्यते (The module cannot be loaded here) at {span}")]
+    ModuleNotLoaded { name: String, span: Span },
+    #[error("आयातः संचिकायाः आरम्भे एव लिख्यते (Imports belong at the start of a file) at {0}")]
+    ImportNotFirst(Span),
+    #[error("मण्डले घोषणाः एव भवन्ति (A module has only declarations, and no statements) at {0}")]
+    StatementInModule(Span),
     #[error("'{name}' इति नाम द्विः प्रयुक्तम् (The name is used twice) at {span}")]
     NamedTwice { name: String, span: Span },
 }
@@ -74,6 +82,15 @@ fn require_new<'n>(name: &String, mut earlier: impl Iterator<Item = &'n String>,
     Ok(())
 }
 
+/// The modules a file loads, which it lists at its start.
+pub fn imports(tokens: &[Token]) -> Vec<(String, Span)> {
+    let pairs = tokens.chunks(3).map_while(|line| match line {
+        [Token { kind: TokenKind::Ayata, .. }, Token { kind: TokenKind::Identifier(name), span }, ..] => Some((name.clone(), *span)),
+        _ => None,
+    });
+    pairs.collect()
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
@@ -83,6 +100,9 @@ pub struct Parser {
     loop_depth: usize,
     /// The names of all enums, also those that are declared further on.
     enums: HashSet<String>,
+    /// The modules that are loaded for this file.
+    modules: HashSet<String>,
+    is_module: bool,
 }
 
 impl Parser {
@@ -94,10 +114,25 @@ impl Parser {
             max_recursion_depth: 256,
             loop_depth: 0,
             enums: HashSet::new(),
+            modules: HashSet::new(),
+            is_module: false,
         }
     }
 
-    /// Adds enums that were declared earlier in a session.
+    /// Lets the file use these modules. Their enums go to `with_enums`, with the
+    /// module in front of the name.
+    pub fn with_modules(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.modules.extend(names);
+        self
+    }
+
+    /// Reads the file of a module, which has no statements outside functions.
+    pub fn of_module(mut self) -> Self {
+        self.is_module = true;
+        self
+    }
+
+    /// Adds enums that were declared elsewhere.
     pub fn with_enums(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.enums.extend(names);
         self
@@ -152,6 +187,7 @@ impl Parser {
             }
         }
 
+        self.parse_imports()?;
         while !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
                 TokenKind::Kriya => {
@@ -185,6 +221,10 @@ impl Parser {
                     self.advance();
                 }
                 _ => {
+                    let span = self.current().span;
+                    if self.is_module && !self.check(&TokenKind::Ayata) {
+                        return Err(ParseError::StatementInModule(span));
+                    }
                     let stmt = self.parse_statement()?;
                     if let Statement::VarDecl { name, span, .. } = &stmt {
                         if constants.contains(name) {
@@ -198,6 +238,33 @@ impl Parser {
         }
 
         Ok(Program { items })
+    }
+
+    /// Reads any number of आयात name।
+    fn parse_imports(&mut self) -> Result<(), ParseError> {
+        let mut earlier = Vec::new();
+        while self.check(&TokenKind::Ayata) {
+            self.advance();
+            let span = self.current().span;
+            let name = self.parse_name("मण्डल-नाम (Module name)")?;
+            require_new(&name, earlier.iter(), span)?;
+            self.consume(TokenKind::Danda, "। (Danda terminator)")?;
+            if !self.modules.contains(&name) {
+                return Err(ParseError::ModuleNotLoaded { name, span });
+            }
+            earlier.push(name);
+        }
+        Ok(())
+    }
+
+    /// Adds what follows the dot to `name`, if that is a module.
+    fn parse_rest_of_name(&mut self, name: String) -> Result<String, ParseError> {
+        if !self.modules.contains(&name) || !self.check(&TokenKind::Dot) {
+            return Ok(name);
+        }
+        self.advance();
+        let inside = self.parse_name("मण्डले नाम (A name in the module)")?;
+        Ok(format!("{}.{}", name, inside))
     }
 
     /// Reads स्थिर x [: T] = expr।
@@ -267,7 +334,9 @@ impl Parser {
     /// Reads विकल्प name, one or more choices, and इति.
     fn parse_enum(&mut self) -> Result<EnumDecl, ParseError> {
         let start = self.consume(TokenKind::Vikalpa, "विकल्प")?.span;
+        let name_span = self.current().span;
         let name = self.parse_name("विकल्प-नाम (Enum name)")?;
+        self.require_not_module(&name, name_span)?;
         let mut choices: Vec<ChoiceDecl> = Vec::new();
         while choices.is_empty() || !self.check(&TokenKind::Iti) {
             let span = self.current().span;
@@ -407,7 +476,7 @@ impl Parser {
                     (p_name, type_ann)
                 };
 
-                self.require_not_enum(&p_name, p_span)?;
+                self.require_free(&p_name, p_span)?;
                 params.push(Param {
                     name: p_name,
                     type_ann,
@@ -459,7 +528,7 @@ impl Parser {
                     self.consume(TokenKind::RBracket, "]")?;
                     Ok(TypeAnnotation::List(Box::new(inner)))
                 } else {
-                    Ok(TypeAnnotation::Simple(name))
+                    Ok(TypeAnnotation::Simple(self.parse_rest_of_name(name)?))
                 }
             }
             TokenKind::LBracket => {
@@ -497,15 +566,23 @@ impl Parser {
         }
     }
 
-    /// Reads the name of something new, which cannot be the name of an enum.
+    /// Reads the name of something new, which cannot be the name of an enum or a module.
     fn parse_new_name(&mut self, expected: &str) -> Result<String, ParseError> {
         let span = self.current().span;
         let name = self.parse_name(expected)?;
-        self.require_not_enum(&name, span)?;
+        self.require_free(&name, span)?;
         Ok(name)
     }
 
-    fn require_not_enum(&self, name: &str, span: Span) -> Result<(), ParseError> {
+    fn require_not_module(&self, name: &str, span: Span) -> Result<(), ParseError> {
+        if self.modules.contains(name) {
+            return Err(ParseError::ModuleNameTaken { name: name.to_string(), span });
+        }
+        Ok(())
+    }
+
+    fn require_free(&self, name: &str, span: Span) -> Result<(), ParseError> {
+        self.require_not_module(name, span)?;
         if self.enums.contains(name) {
             return Err(ParseError::EnumNameTaken { name: name.to_string(), span });
         }
@@ -636,6 +713,7 @@ impl Parser {
             }
 
             TokenKind::Sthira => Err(ParseError::ConstantInside(cur.span)),
+            TokenKind::Ayata => Err(ParseError::ImportNotFirst(cur.span)),
 
             // यदि condition ... [अन्यथायदि condition ...]* [अन्यथा ...] इति
             TokenKind::Yadi => {
@@ -996,6 +1074,7 @@ impl Parser {
             }
             TokenKind::Identifier(id) => {
                 self.advance();
+                let id = self.parse_rest_of_name(id)?;
                 if self.enums.contains(&id) && self.check(&TokenKind::Dot) {
                     return self.parse_choice(id, cur.span);
                 }

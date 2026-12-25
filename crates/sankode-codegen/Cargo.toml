@@ -15,4 +15,5 @@ colored.workspace = true
 [dev-dependencies]
 sankode-lexer = { path = "../sankode-lexer" }
 sankode-parser = { path = "../sankode-parser" }
+sankode-modules = { path = "../sankode-modules" }
 sankode-semantics = { path = "../sankode-semantics" }
