@@ -471,3 +471,137 @@ fn an_enum_can_have_methods_and_contain_itself() {
                   मान वृ = वृक्षः.शाखा(वा: वृक्षः.पत्रम्(म: १), द: वृक्षः.पत्रम्(म: २))।\nमान क: पूर्ण६४ = वृ.योगः()।";
     assert_eq!(check(source), Ok(()));
 }
+
+// --- गुण -----------------------------------------------------------------------
+
+const TRAITS: &str = "गुण मापनीय\nक्रिया मानम्(ऋण स्व) -> पूर्ण६४।\nक्रिया वर्धय(चलऋण स्व, न: पूर्ण६४) -> रिक्त।\n\
+    क्रिया द्विगुणम्(स्व) -> पूर्ण६४\nप्रति स्व.मानम्() * २।\nइति\nइति\n\
+    संरचना पेटी\nक: पूर्ण६४।\nइति\nसंरचना अन्या\nक: पूर्ण६४।\nइति\n\
+    विधान पेटी: मापनीय\nक्रिया मानम्(ऋण स्व) -> पूर्ण६४\nप्रति स्व.क।\nइति\n\
+    क्रिया वर्धय(चलऋण स्व, अ: पूर्ण६४) -> रिक्त\nस्व.क = अ।\nइति\nइति\n\
+    विकल्प दिक्\nउत्तरा।\nइति\nविधान दिक्: मापनीय\nक्रिया मानम्(स्व) -> पूर्ण६४\nप्रति ०।\nइति\nक्रिया वर्धय(चलऋण स्व, अ: पूर्ण६४) -> रिक्त\nइति\nइति\n\
+    क्रिया पश्य(म: ऋण मापनीय) -> पूर्ण६४\nप्रति म.द्विगुणम्()।\nइति\n\
+    क्रिया गृहाण(म: मापनीय) -> मापनीय\nप्रति म।\nइति\n\
+    क्रिया विकुरु(म: चलऋण मापनीय) -> रिक्त\nम.वर्धय(३)।\nइति\n";
+
+fn check_with_traits(statements: &str) -> Result<(), TypeError> {
+    check(&format!("{}क्रिया मुख्य() -> रिक्त\n{}\nइति\n", TRAITS, statements))
+}
+
+/// Declares मापनीय with these methods, and a structure पेटी that has it with those.
+fn check_impl(of_trait: &str, of_type: &str) -> Result<(), TypeError> {
+    check(&format!("गुण मापनीय\n{}\nइति\nसंरचना पेटी\nक: पूर्ण६४।\nइति\nविधान पेटी: मापनीय\n{}\nइति\n", of_trait, of_type))
+}
+
+#[test]
+fn a_value_can_be_used_as_any_trait_it_has() {
+    for ok in [
+        "मान म: मापनीय = पेटी(क: १)।\nमुद्रय(म.मानम्(), म.द्विगुणम्())।",
+        "मान स: सूची[मापनीय] = [पेटी(क: १), दिक्.उत्तरा]।\nप्रत्येक म मध्ये स\nमुद्रय(पश्य(म))।\nइति\nमुद्रय(स[०].मानम्())।",
+        "मान विकार्य स: सूची[मापनीय] = []।\nसूची_संयोजय(स, पेटी(क: १))।",
+        "मान प = पेटी(क: १)।\nमुद्रय(पश्य(ऋण प), पश्य(प), प.द्विगुणम्())।",
+        "मान विकार्य प = पेटी(क: १)।\nविकुरु(चलऋण प)।",
+        "मान म = गृहाण(गृहाण(दिक्.उत्तरा))।",
+    ] {
+        assert_eq!(check_with_traits(ok), Ok(()), "{}", ok);
+    }
+}
+
+#[test]
+fn other_values_cannot_be_used_as_a_trait() {
+    for wrong in [
+        "मान म: मापनीय = अन्या(क: १)।",
+        "मान म: मापनीय = ५।",
+        "मान स: सूची[मापनीय] = [अन्या(क: १)]।",
+        "पश्य(ऋण अन्या(क: १))।",
+        // Something else could be put into the list through the other type.
+        "मान स = [पेटी(क: १)]।\nमान त: सूची[मापनीय] = स।",
+        "मान विकार्य प = पेटी(क: १)।\nविकुरु(ऋण प)।",
+        "मान म: मापनीय = पेटी(क: १)।\nमान प: पेटी = म।",
+        "मान म: मापनीय = पेटी(क: १)।\nमान न: मापनीय = पेटी(क: १)।\nमुद्रय(म == न)।",
+    ] {
+        assert_mismatch(check_with_traits(wrong));
+    }
+}
+
+#[test]
+fn only_the_methods_of_a_trait_can_be_used_through_it() {
+    let own = "विधान पेटी\nक्रिया स्वकीयम्(स्व) -> पूर्ण६४\nप्रति १।\nइति\nइति\n";
+    let with = |statements: &str| check(&format!("{}{}क्रिया मुख्य() -> रिक्त\n{}\nइति\n", TRAITS, own, statements));
+    assert_eq!(with("मुद्रय(पेटी(क: १).स्वकीयम्())।"), Ok(()));
+    assert!(matches!(with("मान म: मापनीय = पेटी(क: १)।\nमुद्रय(म.स्वकीयम्())।"), Err(TypeError::UndefinedMethod { .. })));
+    assert!(with("मान म: मापनीय = पेटी(क: १)।\nमुद्रय(म.क)।").is_err());
+    assert!(matches!(with("मान म: मापनीय = पेटी(क: १)।\nम.वर्धय(२)।"), Err(TypeError::CannotMutateImmutable { .. })));
+    assert!(matches!(with("पेटी(क: १).द्विगुणम्(१)।"), Err(TypeError::ArgCountMismatch { .. })));
+}
+
+#[test]
+fn an_impl_has_every_method_of_the_trait_and_no_other() {
+    let two = "क्रिया अ(स्व) -> पूर्ण६४।\nक्रिया आ(स्व) -> पूर्ण६४।\nक्रिया इ(स्व) -> पूर्ण६४\nप्रति १।\nइति";
+    let body = |name: &str| format!("क्रिया {}(स्व) -> पूर्ण६४\nप्रति २।\nइति\n", name);
+    assert_eq!(check_impl(two, &(body("अ") + &body("आ"))), Ok(()));
+    assert_eq!(check_impl(two, &(body("अ") + &body("आ") + &body("इ"))), Ok(()));
+    match check_impl(two, "") {
+        Err(TypeError::MissingMethods { missing, .. }) => assert_eq!(missing, "अ, आ"),
+        other => panic!("{:?}", other),
+    }
+    match check_impl(two, &(body("अ") + &body("आ") + &body("ई"))) {
+        Err(TypeError::NotInTrait { method, .. }) => assert_eq!(method, "ई"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn methods_have_the_types_their_trait_says() {
+    let declared = "क्रिया अ(ऋण स्व, क: पूर्ण६४) -> पूर्ण६४।";
+    for ok in ["ऋण स्व, ख: पूर्ण६४", "स्व, क: पूर्ण६४"] {
+        assert_eq!(check_impl(declared, &format!("क्रिया अ({}) -> पूर्ण६४\nप्रति १।\nइति", ok)), Ok(()), "{}", ok);
+    }
+    for wrong in ["(चलऋण स्व, क: पूर्ण६४) -> पूर्ण६४", "(स्व) -> पूर्ण६४", "(स्व, क: पूर्ण३२) -> पूर्ण६४", "(क: पूर्ण६४, स्व) -> पूर्ण६४"] {
+        assert_mismatch(check_impl(declared, &format!("क्रिया अ{}\nप्रति १।\nइति", wrong)));
+    }
+    assert_mismatch(check_impl(declared, "क्रिया अ(ऋण स्व, क: पूर्ण६४) -> अंश६४\nप्रति १.०।\nइति"));
+}
+
+#[test]
+fn a_body_in_a_trait_is_checked_once_and_for_all_types() {
+    // Nothing has this trait, and the body may use only what the trait has.
+    let with = |body: &str| check(&format!("गुण मापनीय\nक्रिया अ(स्व) -> पूर्ण६४।\nक्रिया आ(स्व) -> पूर्ण६४\n{}\nइति\nइति\n", body));
+    assert_eq!(with("प्रति स्व.अ()।"), Ok(()));
+    assert_mismatch(with("प्रति \"अ\"।"));
+    assert!(matches!(with("प्रति स्व.इ()।"), Err(TypeError::UndefinedMethod { .. })));
+    assert!(with("प्रति स्व.क।").is_err());
+    assert_missing_return(with("मुद्रय(१)।"), "आ");
+}
+
+#[test]
+fn a_type_has_one_method_of_each_name() {
+    let plain = "विधान पेटी\nक्रिया अ(स्व)\nइति\nइति\n";
+    let trait_ = "गुण ग\nक्रिया अ(स्व)\nइति\nइति\nविधान पेटी: ग\nइति\n";
+    let structure = "संरचना पेटी\nक: पूर्ण६४।\nइति\nसंरचना अन्या\nक: पूर्ण६४।\nइति\n";
+    let with = |blocks: &[&str]| check(&format!("{}{}", structure, blocks.concat()));
+    assert_eq!(with(&[plain, &plain.replace("पेटी", "अन्या")]), Ok(()));
+    for twice in [[plain, plain], [plain, trait_], [trait_, plain], [trait_, "विधान पेटी: ग\nइति\n"]] {
+        assert!(matches!(with(&twice), Err(TypeError::MethodTwice { .. })), "{:?}", twice);
+    }
+}
+
+#[test]
+fn a_trait_gets_no_methods_from_outside() {
+    // No type would have them.
+    let source = format!("{}विधान मापनीय\nक्रिया नवम्(स्व)\nइति\nइति\n", TRAITS);
+    assert!(matches!(check(&source), Err(TypeError::UndefinedStruct { .. })));
+}
+
+#[test]
+fn only_declared_types_without_references_have_traits() {
+    let with = |target: &str| {
+        check(&format!("गुण ग\nक्रिया अ(स्व)\nइति\nइति\nसंरचना ऋणी\nर: ऋण सूत्र।\nइति\nसंरचना बाह्या\nऋ: सूची[ऋणी]।\nइति\nविधान {}: ग\nइति\n", target))
+    };
+    for target in ["ऋणी", "बाह्या"] {
+        assert!(matches!(with(target), Err(TypeError::TraitWithReferences { .. })), "{}", target);
+    }
+    for target in ["नास्ति", "ग", "पूर्ण६४"] {
+        assert!(matches!(with(target), Err(TypeError::UndefinedStruct { .. })), "{}", target);
+    }
+}

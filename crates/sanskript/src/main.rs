@@ -160,9 +160,12 @@ fn run_repl(mut ime_enabled: bool) {
                                     println!("{} {}", "विकल्पः संदृष्टः:".green(), declared.name);
                                     interpreter.enums.insert(declared.name.clone(), declared);
                                 }
+                                TopLevelItem::Trait(declared) => {
+                                    println!("{} {}", "गुणः संदृष्टः:".green(), declared.name);
+                                }
                                 TopLevelItem::Impl(imp) => {
                                     println!("{} {}", "विधानं संदृष्टम्:".green(), imp.target);
-                                    for method in imp.methods {
+                                    for method in imp.all_methods().cloned() {
                                         interpreter.methods.insert(
                                             (imp.target.clone(), method.name.clone()),
                                             method,

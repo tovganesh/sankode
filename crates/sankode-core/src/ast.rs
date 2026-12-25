@@ -10,6 +10,7 @@ pub enum TopLevelItem {
     Function(FunctionDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Trait(TraitDecl),
     Impl(ImplBlock),
     Constant(ConstantDecl),
     Statement(Statement),
@@ -74,11 +75,39 @@ pub struct ChoiceDecl {
     pub span: Span,
 }
 
+/// गुण name methods इति
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub name: String,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub declared: FunctionDecl,
+    /// Whether types get this body unless they write their own. If not, the
+    /// body in `declared` is empty.
+    pub has_body: bool,
+}
+
+/// विधान target [: trait] methods इति
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplBlock {
     pub target: String,
+    /// The trait that the methods belong to.
+    pub of: Option<String>,
     pub methods: Vec<FunctionDecl>,
+    /// Copies of the methods that the trait has a body for and `methods` lacks.
+    pub inherited: Vec<FunctionDecl>,
     pub span: Span,
+}
+
+impl ImplBlock {
+    /// Every method the target gets from this block.
+    pub fn all_methods(&self) -> impl Iterator<Item = &FunctionDecl> {
+        self.methods.iter().chain(&self.inherited)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

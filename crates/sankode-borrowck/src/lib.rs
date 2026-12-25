@@ -245,6 +245,13 @@ impl<'a> Checker<'a> {
                     let effects = self.check_function(func, program.function(&func.name))?;
                     all.insert((None, func.name.clone()), effects);
                 }
+                TopLevelItem::Trait(declared) => {
+                    for method in declared.methods.iter().filter(|method| method.has_body) {
+                        let method = &method.declared;
+                        let effects = self.check_function(method, program.method(&declared.name, &method.name))?;
+                        all.insert((Some(declared.name.clone()), method.name.clone()), effects);
+                    }
+                }
                 TopLevelItem::Impl(block) => {
                     for method in &block.methods {
                         let effects = self.check_function(method, program.method(&block.target, &method.name))?;
@@ -252,6 +259,19 @@ impl<'a> Checker<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A call through a trait may run the method of any type that has it, and an
+        // inherited method runs the body in the trait.
+        for item in &program.program.items {
+            let TopLevelItem::Impl(block) = item else { continue };
+            let Some(of) = &block.of else { continue };
+            let method_of = |owner: &String, method: &FunctionDecl| (Some(owner.clone()), method.name.clone());
+            for method in &block.methods {
+                all.entry(method_of(of, method)).or_default().calls.insert(method_of(&block.target, method));
+            }
+            for method in &block.inherited {
+                all.entry(method_of(&block.target, method)).or_default().calls.insert(method_of(of, method));
             }
         }
         Ok(all)

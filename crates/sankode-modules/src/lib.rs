@@ -6,7 +6,7 @@
 
 mod names;
 
-use sankode_core::{Program, Span, TopLevelItem, SOURCE_EXTENSION};
+use sankode_core::{Program, Span, TopLevelItem, TraitDecl, SOURCE_EXTENSION, Token};
 use sankode_lexer::{LexError, Lexer};
 use sankode_parser::{imports, ParseError, Parser};
 use std::collections::{HashMap, HashSet};
@@ -55,17 +55,44 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     loader.read(&source)
 }
 
+/// What the parser must know of other text: enums by name, and whole traits.
+#[derive(Clone, Default)]
+struct Known {
+    enums: HashSet<String>,
+    traits: HashMap<String, TraitDecl>,
+}
+
+impl Known {
+    fn add(&mut self, items: &[TopLevelItem]) {
+        for item in items {
+            match item {
+                TopLevelItem::Enum(declared) => {
+                    self.enums.insert(declared.name.clone());
+                }
+                TopLevelItem::Trait(declared) => {
+                    self.traits.insert(declared.name.clone(), declared.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn tell(&self, parser: Parser) -> Parser {
+        parser.with_enums(self.enums.iter().cloned()).with_traits(self.traits.values().cloned())
+    }
+}
+
 /// Reads source text that belongs to one program, such as the lines of a session.
 #[derive(Clone)]
 pub struct Loader {
     folder: PathBuf,
-    /// The enums of each module that was read, with the module in front.
-    modules: HashMap<String, Vec<String>>,
+    /// What each module that was read declares, with the module in front.
+    modules: HashMap<String, Known>,
     /// The modules that are being read, each loaded by the one before it.
     loading: Vec<String>,
     /// What the text read so far has loaded and declared.
     imported: HashSet<String>,
-    enums: HashSet<String>,
+    declared: Known,
 }
 
 impl Loader {
@@ -75,7 +102,7 @@ impl Loader {
         if folder.as_os_str().is_empty() {
             folder.push(".");
         }
-        Loader { folder, modules: HashMap::new(), loading: Vec::new(), imported: HashSet::new(), enums: HashSet::new() }
+        Loader { folder, modules: HashMap::new(), loading: Vec::new(), imported: HashSet::new(), declared: Known::default() }
     }
 
     /// Returns what `source` declares and does, after the modules it is the first to
@@ -94,15 +121,17 @@ impl Loader {
             self.load_module(&name, span, &mut items)?;
             self.imported.insert(name);
         }
-        let parser = Parser::new(tokens).with_modules(self.imported.iter().cloned());
-        let own = parser.with_enums(self.enums_of(&self.imported)).with_enums(self.enums.iter().cloned()).parse_program()?.items;
-        self.enums.extend(enum_names(&own));
+        let parser = self.parser(tokens, self.imported.iter().cloned());
+        let own = self.declared.tell(parser).parse_program()?.items;
+        self.declared.add(&own);
         items.extend(own);
         Ok(Program { items })
     }
 
-    fn enums_of<'n>(&self, modules: impl IntoIterator<Item = &'n String>) -> Vec<String> {
-        modules.into_iter().flat_map(|name| self.modules[name].iter().cloned()).collect()
+    /// A parser for text that uses these modules, which are loaded.
+    fn parser(&self, tokens: Vec<Token>, modules: impl Iterator<Item = String> + Clone) -> Parser {
+        let parser = Parser::new(tokens).with_modules(modules.clone());
+        modules.fold(parser, |parser, name| self.modules[&name].tell(parser))
     }
 
     /// Adds the content of a module to `items`, unless it was loaded before.
@@ -126,10 +155,11 @@ impl Loader {
         }
         self.loading.pop();
 
-        let enums = self.enums_of(&imported);
-        let mut own = Parser::new(tokens).of_module().with_modules(imported).with_enums(enums).parse_program()?.items;
+        let mut own = self.parser(tokens, imported.into_iter()).of_module().parse_program()?.items;
         names::qualify(&mut own, name);
-        self.modules.insert(name.to_string(), enum_names(&own).collect());
+        let mut known = Known::default();
+        known.add(&own);
+        self.modules.insert(name.to_string(), known);
         items.extend(own);
         Ok(())
     }
@@ -151,11 +181,4 @@ impl Loader {
 /// The form in which the lexer gives names.
 fn normalized(name: &str) -> String {
     name.nfkc().collect()
-}
-
-fn enum_names(items: &[TopLevelItem]) -> impl Iterator<Item = String> + '_ {
-    items.iter().filter_map(|item| match item {
-        TopLevelItem::Enum(declared) => Some(declared.name.clone()),
-        _ => None,
-    })
 }

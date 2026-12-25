@@ -1,8 +1,8 @@
 use sankode_core::{
     BinaryOp, Branch, ChoiceDecl, ConstantDecl, EnumDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
-    StructDecl, Token, TokenKind, TopLevelItem, TypeAnnotation, UnaryOp,
+    StructDecl, Token, TokenKind, TopLevelItem, TraitDecl, TraitMethod, TypeAnnotation, UnaryOp,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq)]
@@ -35,6 +35,10 @@ pub enum ParseError {
     ImportNotFirst(Span),
     #[error("मण्डले घोषणाः एव भवन्ति (A module has only declarations, and no statements) at {0}")]
     StatementInModule(Span),
+    #[error("अज्ञातः गुणः (Unknown trait) '{name}' at {span}")]
+    UnknownTrait { name: String, span: Span },
+    #[error("गुणस्य विधिः '{name}' 'स्व' इत्यनेन आरभेत (A method of a trait begins with स्व) at {span}")]
+    MethodWithoutSelf { name: String, span: Span },
     #[error("'{name}' इति नाम द्विः प्रयुक्तम् (The name is used twice) at {span}")]
     NamedTwice { name: String, span: Span },
 }
@@ -103,6 +107,8 @@ pub struct Parser {
     /// The modules that are loaded for this file.
     modules: HashSet<String>,
     is_module: bool,
+    /// Traits that are declared elsewhere.
+    traits: HashMap<String, TraitDecl>,
 }
 
 impl Parser {
@@ -116,6 +122,7 @@ impl Parser {
             enums: HashSet::new(),
             modules: HashSet::new(),
             is_module: false,
+            traits: HashMap::new(),
         }
     }
 
@@ -135,6 +142,12 @@ impl Parser {
     /// Adds enums that were declared elsewhere.
     pub fn with_enums(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.enums.extend(names);
+        self
+    }
+
+    /// Adds traits that were declared elsewhere.
+    pub fn with_traits(mut self, traits: impl IntoIterator<Item = TraitDecl>) -> Self {
+        self.traits.extend(traits.into_iter().map(|declared| (declared.name.clone(), declared)));
         self
     }
 
@@ -205,6 +218,9 @@ impl Parser {
                     }
                     items.push(TopLevelItem::Enum(declared));
                 }
+                TokenKind::Guna => {
+                    items.push(TopLevelItem::Trait(self.parse_trait()?));
+                }
                 TokenKind::Vidhana => {
                     let imp = self.parse_impl()?;
                     items.push(TopLevelItem::Impl(imp));
@@ -237,7 +253,60 @@ impl Parser {
             }
         }
 
+        self.inherit_methods(&mut items)?;
         Ok(Program { items })
+    }
+
+    /// Gives every विधान of a trait the bodies that it leaves to the trait.
+    fn inherit_methods(&mut self, items: &mut [TopLevelItem]) -> Result<(), ParseError> {
+        let (mut traits, mut structures) = (Vec::new(), Vec::new());
+        for item in items.iter() {
+            match item {
+                TopLevelItem::Trait(declared) => {
+                    require_new(&declared.name, traits.iter().copied().chain(structures.iter().copied()), declared.span)?;
+                    traits.push(&declared.name);
+                    self.traits.insert(declared.name.clone(), declared.clone());
+                }
+                TopLevelItem::Struct(declared) => {
+                    require_new(&declared.name, traits.iter().copied(), declared.span)?;
+                    structures.push(&declared.name);
+                }
+                _ => {}
+            }
+        }
+        for item in items {
+            let TopLevelItem::Impl(block) = item else { continue };
+            let Some(name) = &block.of else { continue };
+            let of = self.traits.get(name).ok_or_else(|| ParseError::UnknownTrait { name: name.clone(), span: block.span })?;
+            let missing = of.methods.iter().filter(|method| {
+                method.has_body && block.methods.iter().all(|own| own.name != method.declared.name)
+            });
+            block.inherited = missing.map(|method| method.declared.clone()).collect();
+        }
+        Ok(())
+    }
+
+    /// Reads गुण name, one or more methods with or without a body, and इति.
+    fn parse_trait(&mut self) -> Result<TraitDecl, ParseError> {
+        let start = self.consume(TokenKind::Guna, "गुण")?.span;
+        let name = self.parse_new_name("गुण-नाम (Trait name)")?;
+        let mut methods: Vec<TraitMethod> = Vec::new();
+        while methods.is_empty() || !self.check(&TokenKind::Iti) {
+            let mut declared = self.parse_signature()?;
+            require_new(&declared.name, methods.iter().map(|method| &method.declared.name), declared.span)?;
+            if declared.params.first().map_or(true, |param| param.name != "स्व") {
+                return Err(ParseError::MethodWithoutSelf { name: declared.name, span: declared.span });
+            }
+            let has_body = !self.check(&TokenKind::Danda);
+            if has_body {
+                self.parse_function_body(&mut declared)?;
+            } else {
+                declared.span = declared.span.merge(self.advance().span);
+            }
+            methods.push(TraitMethod { declared, has_body });
+        }
+        let end = self.consume(TokenKind::Iti, "इति")?.span;
+        Ok(TraitDecl { name, methods, span: start.merge(end) })
     }
 
     /// Reads any number of आयात name।
@@ -389,6 +458,14 @@ impl Parser {
             }
         };
 
+        let of = if self.check(&TokenKind::Colon) {
+            self.advance();
+            let name = self.parse_name("गुण-नाम (Trait name)")?;
+            Some(self.parse_rest_of_name(name)?)
+        } else {
+            None
+        };
+
         let mut methods = Vec::new();
         while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
             if self.check(&TokenKind::Kriya) {
@@ -409,12 +486,31 @@ impl Parser {
         let end_tok = self.consume(TokenKind::Iti, "इति")?;
         Ok(ImplBlock {
             target,
+            of,
             methods,
+            inherited: Vec::new(),
             span: vid_tok.span.merge(end_tok.span),
         })
     }
 
     fn parse_function(&mut self) -> Result<FunctionDecl, ParseError> {
+        let mut function = self.parse_signature()?;
+        self.parse_function_body(&mut function)?;
+        Ok(function)
+    }
+
+    /// Reads statements and the इति after them.
+    fn parse_function_body(&mut self, function: &mut FunctionDecl) -> Result<(), ParseError> {
+        while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
+            function.body.push(self.parse_statement()?);
+        }
+        let end = self.consume(TokenKind::Iti, "इति (End of block)")?.span;
+        function.span = function.span.merge(end);
+        Ok(())
+    }
+
+    /// Reads क्रिया name(parameters) [-> Type], and leaves the body empty.
+    fn parse_signature(&mut self) -> Result<FunctionDecl, ParseError> {
         let kriya_tok = self.consume(TokenKind::Kriya, "क्रिया")?;
 
         // Function name
@@ -500,20 +596,12 @@ impl Parser {
             None
         };
 
-        // Function Body: statement list until 'इति'
-        let mut body = Vec::new();
-        while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-            body.push(self.parse_statement()?);
-        }
-
-        let end_tok = self.consume(TokenKind::Iti, "इति (End of block)")?;
-
         Ok(FunctionDecl {
             name,
             params,
             return_type,
-            body,
-            span: kriya_tok.span.merge(end_tok.span),
+            body: Vec::new(),
+            span: kriya_tok.span,
         })
     }
 

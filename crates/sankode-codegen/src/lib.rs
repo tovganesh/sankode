@@ -359,6 +359,7 @@ impl CodeGenerator {
         let mut functions: Vec<FunctionDecl> = Vec::new();
         let mut top_stmts: Vec<Statement> = Vec::new();
         let mut impl_methods: HashMap<String, Vec<FunctionDecl>> = HashMap::new();
+        let mut trait_methods: Vec<&FunctionDecl> = Vec::new();
 
         for item in &program.items {
             match item {
@@ -369,10 +370,13 @@ impl CodeGenerator {
                     functions.push(func.clone());
                 }
                 TopLevelItem::Impl(imp) => {
-                    impl_methods.entry(imp.target.clone()).or_default().extend(imp.methods.clone());
+                    impl_methods.entry(imp.target.clone()).or_default().extend(imp.all_methods().cloned());
                 }
                 TopLevelItem::Statement(stmt) => {
                     top_stmts.push(stmt.clone());
+                }
+                TopLevelItem::Trait(declared) => {
+                    trait_methods.extend(declared.methods.iter().map(|method| &method.declared));
                 }
                 // `kinds` has the enums.
                 TopLevelItem::Enum(_) | TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
@@ -535,10 +539,14 @@ impl CodeGenerator {
         // Structs may give the same method name different parameter counts
         out.push_str("/* === Method Call Dispatchers === */\n");
         let mut method_to_structs: HashMap<(String, usize), Vec<String>> = HashMap::new();
+        let key = |m: &FunctionDecl| (m.name.clone(), m.params.iter().filter(|p| p.name != "स्व").count());
+        // A method of a trait can be called even if no type has the trait.
+        for m in trait_methods {
+            method_to_structs.entry(key(m)).or_default();
+        }
         for (st_name, methods) in &impl_methods {
             for m in methods {
-                let param_count = m.params.iter().filter(|p| p.name != "स्व").count();
-                method_to_structs.entry((m.name.clone(), param_count)).or_default().push(st_name.clone());
+                method_to_structs.entry(key(m)).or_default().push(st_name.clone());
             }
         }
         for ((mname, param_count), st_list) in &method_to_structs {

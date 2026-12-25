@@ -257,7 +257,7 @@ fn run_repl() {
                 let _ = rl.add_history_entry(line.as_str());
 
                 // Wrap statement in main if needed or evaluate line
-                let is_declaration = matches!(trimmed.split_whitespace().next(), Some("स्थिर" | "विकल्प" | "आयात"));
+                let is_declaration = matches!(trimmed.split_whitespace().next(), Some("स्थिर" | "विकल्प" | "आयात" | "संरचना" | "गुण" | "विधान"));
                 let wrapped = if !trimmed.starts_with("क्रिया") && !is_declaration {
                     format!("क्रिया मुख्य() -> रिक्त\n{}\nइति", trimmed)
                 } else {

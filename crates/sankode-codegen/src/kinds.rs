@@ -151,7 +151,7 @@ impl Kinds {
                     code.push((body, &func.body));
                 }
                 TopLevelItem::Impl(imp) => {
-                    for method in &imp.methods {
+                    for method in imp.all_methods() {
                         let body = kinds.add_body(method, Some(imp.target.clone()));
                         kinds.methods.insert((imp.target.clone(), method.name.clone()), body);
                         code.push((body, &method.body));
@@ -163,7 +163,8 @@ impl Kinds {
                     }
                     code.push((TOP_LEVEL, std::slice::from_ref(stmt)));
                 }
-                TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
+                // Types have copies of the bodies they inherit.
+                TopLevelItem::Trait(_) | TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
             }
         }
 
