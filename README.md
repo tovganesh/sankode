@@ -53,7 +53,7 @@ It covers:
 - **Phonetic Typing**: Write Devanagari using standard English keyboard transliteration (`sankode-ime`).
 - **Syntax**: Devanagari numerals (`०`-`९`), zero curly braces (`{ }`), statement Dandas (`।`).
 - **Data Types & Variables**: `पूर्ण६४`, `अंश६४`, `सूत्र`, `द्वैध`, `रिक्त`, immutable `मान` vs mutable `विकार्य`.
-- **Functions & Control Flow**: `क्रिया`, `प्रति`, `यदि` / `अन्यथायदि` / `अन्यथा`, `यावत्` loops with `भङ्ग` and `अनुवृत्त`, and the logical operators `तथा`, `अथवा`, and `नहि`.
+- **Functions & Control Flow**: `क्रिया`, `प्रति`, `यदि` / `अन्यथायदि` / `अन्यथा`, `यावत्` and `प्रत्येक` loops with `भङ्ग` and `अनुवृत्त`, and the logical operators `तथा`, `अथवा`, and `नहि`.
 - **Structures & Methods**: `संरचना`, `विधान`, `स्व`, and `चलऋण स्व`.
 - **Ownership**: Rust-inspired move semantics, immutable borrowing (`ऋण`), and mutable borrowing (`चलऋण`).
 - **Dual Runtime & Studio**: Compiled `sankode`, dynamic `sanskript` REPL, and web `sankode-studio`.
@@ -138,7 +138,7 @@ Measured in one run on an Intel Core i9-13900H running Windows 11, with MSVC 19.
 
 - **The ownership checker has gaps.** Values read from a `सूची` whose element type is not known are not followed, so a list inside such a list can have two owners. `सूची_सृज` with a list or structure as the initial value repeats the same one, and does not copy it. The checker also rejects some valid programs, because a borrow lasts until the end of the block of its variable, and borrowing one field borrows the whole structure.
 - **Memory is freed by reference counting,** in the interpreter and in native code, and not by the ownership checker. A list made to contain itself, which is possible through an untyped `सूची`, is never freed.
-- **The language is incomplete.** There are no modules, and `स्थिर`, `विकल्प`, `गुण`, and `प्रत्येक` are reserved but not implemented.
+- **The language is incomplete.** There are no modules, and `स्थिर`, `विकल्प`, and `गुण` are reserved but not implemented.
 - **Calls can nest at most 10,000 deep.** Going deeper stops the program with an error, in the interpreter and in native code.
 - **The smaller integer types have no arithmetic.** Types such as `पूर्ण३२` and `अपू८` accept literals that fit, and can be stored, passed, and compared, but not added or converted.
 

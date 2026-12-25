@@ -1,6 +1,6 @@
 use crate::types::Type;
 use sankode_core::{
-    BinaryOp, Expr, ExprKind, FunctionDecl, Program, Span, Statement, TopLevelItem, UnaryOp,
+    BinaryOp, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -826,6 +826,32 @@ impl TypeChecker {
                 }
 
                 self.enter_scope();
+                for s in body {
+                    self.check_statement(s)?;
+                }
+                self.exit_scope();
+
+                Ok(())
+            }
+            Statement::ForEach { name, repeated, body, span } => {
+                let item_ty = match repeated {
+                    Repeated::List(list) => {
+                        let list_ty = self.check_expr(list)?;
+                        list_ty.repeated_item().ok_or_else(|| TypeError::Mismatch {
+                            expected: "सूची (List)".to_string(),
+                            found: list_ty.to_string(),
+                            span: list.span,
+                        })?
+                    }
+                    Repeated::Range { start, end } => {
+                        self.expect_type(start, &Type::Purna64)?;
+                        self.expect_type(end, &Type::Purna64)?;
+                        Type::Purna64
+                    }
+                };
+
+                self.enter_scope();
+                self.define_var(name.clone(), item_ty, false, *span);
                 for s in body {
                     self.check_statement(s)?;
                 }

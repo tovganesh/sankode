@@ -255,3 +255,69 @@ fn else_if_returns_only_if_every_branch_does() {
     assert_missing_return(check_integer_function(&format!("{}इति", chain)), "फलम्");
     assert_eq!(check_integer_function(&format!("{}अन्यथा\nप्रति ३।\nइति", chain)), Ok(()));
 }
+
+// --- प्रत्येक -----------------------------------------------------------------
+
+const LENDING: &str = "संरचना पेटी\nमूल्यम्: पूर्ण६४।\nइति\n\
+                   क्रिया भक्ष(प: पेटी) -> रिक्त\nइति\n\
+                   क्रिया पश्य(प: ऋण पेटी) -> रिक्त\nइति\n";
+
+fn check_with_box(statements: &str) -> Result<(), TypeError> {
+    check(&format!("{}क्रिया मुख्य() -> रिक्त\n{}\nइति\n", LENDING, statements))
+}
+
+#[test]
+fn for_each_gives_its_variable_the_type_of_the_items() {
+    for good in [
+        "प्रत्येक क मध्ये [१, २]\nमान ख: पूर्ण६४ = क।\nइति",
+        "प्रत्येक क मध्ये [\"अ\"]\nमान ख: सूत्र = क।\nइति",
+        "प्रत्येक क मध्ये ऋण [१.५]\nमान ख: अंश६४ = क।\nइति",
+        "प्रत्येक क मध्ये [[१], [२]]\nमान ख: ऋण सूची[पूर्ण६४] = क।\nप्रत्येक ग मध्ये क\nमान घ: पूर्ण६४ = ग।\nइति\nइति",
+        "मान स: सूची = [१]।\nप्रत्येक क मध्ये स\nमान ख: सूत्र = क।\nइति",
+        "मान स: सूची = [१]।\nप्रत्येक क मध्ये स[०]\nइति",
+    ] {
+        assert_eq!(check_main(good), Ok(()), "{}", good);
+    }
+    for wrong in ["प्रत्येक क मध्ये [१, २]\nमान ख: सूत्र = क।\nइति", "प्रत्येक क मध्ये [[१]]\nमान ख: सूची[पूर्ण६४] = क।\nइति"] {
+        assert_mismatch(check_main(wrong));
+    }
+}
+
+#[test]
+fn for_each_lends_structures() {
+    let list = "मान स = [पेटी(मूल्यम्: १)]।\n";
+    assert_eq!(check_with_box(&format!("{}प्रत्येक प मध्ये स\nमुद्रय(प.मूल्यम्)।\nपश्य(प)।\nइति", list)), Ok(()));
+    assert_mismatch(check_with_box(&format!("{}प्रत्येक प मध्ये स\nभक्ष(प)।\nइति", list)));
+}
+
+#[test]
+fn for_each_counts_with_whole_numbers() {
+    assert_eq!(check_main("मान न = ३।\nप्रत्येक क मध्ये ०..न\nमान ख: पूर्ण६४ = क।\nइति"), Ok(()));
+    assert_eq!(check_main("मान स: सूची = [१]।\nप्रत्येक क मध्ये स[०]..५\nइति"), Ok(()));
+    for wrong in ["०.५..२", "०..२.०", "\"अ\"..५", "०..सत्यम्", "०..[१]"] {
+        assert_mismatch(check_main(&format!("प्रत्येक क मध्ये {}\nइति", wrong)));
+    }
+}
+
+#[test]
+fn for_each_needs_a_list() {
+    for wrong in ["५", "\"अबक\"", "सत्यम्"] {
+        assert_mismatch(check_main(&format!("प्रत्येक क मध्ये {}\nइति", wrong)));
+    }
+}
+
+#[test]
+fn the_variable_of_for_each_is_its_own() {
+    assert_immutable(check_main("प्रत्येक क मध्ये ०..५\nक = ७।\nइति"), "क");
+    assert!(matches!(check_main("प्रत्येक क मध्ये ०..५\nइति\nमुद्रय(क)।"), Err(TypeError::UndefinedVar { .. })));
+    // What it goes through still sees an earlier variable of the same name.
+    assert_eq!(check_main("मान क = [१]।\nप्रत्येक क मध्ये क\nमान ख: पूर्ण६४ = क।\nइति"), Ok(()));
+}
+
+#[test]
+fn for_each_may_end_without_returning() {
+    assert_missing_return(check_integer_function("प्रत्येक ख मध्ये ०..५\nप्रति ख।\nइति"), "फलम्");
+    // The भङ्ग leaves the inner loop only.
+    let inner = "यावत् सत्यम्\nप्रत्येक ख मध्ये ०..५\nभङ्ग।\nइति\nइति";
+    assert_eq!(check_integer_function(inner), Ok(()));
+}

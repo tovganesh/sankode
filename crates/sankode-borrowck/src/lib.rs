@@ -7,10 +7,11 @@
 //!   end of that variable's block, or until it gets another value.
 //! - A list or structure has one owner, so none can be moved out of another
 //!   value or from behind a reference. Strings never change and are copied.
+//! - A प्रत्येक borrows its list until it ends.
 //! - A value read from a सूची of unnamed element type has no known type. Such
 //!   values are not followed.
 
-use sankode_core::{BinaryOp, Expr, ExprKind, FunctionDecl, Span, Statement, TopLevelItem};
+use sankode_core::{BinaryOp, Expr, ExprKind, FunctionDecl, Repeated, Span, Statement, TopLevelItem};
 use sankode_semantics::{FuncSignature, Type, TypedProgram};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
@@ -446,26 +447,27 @@ impl<'a> Checker<'a> {
                 }
                 self.state = after_then.join(std::mem::take(&mut self.state));
             }
-            Statement::While { condition, body, .. } => loop {
-                let before = self.state.clone();
-                self.check_condition(condition)?;
-                let mut after = self.state.clone();
+            Statement::While { condition, body, .. } => {
                 // The condition never ends यावत् सत्यम्.
-                after.unreachable = matches!(condition.kind, ExprKind::BoolLiteral(true));
-                self.loops.push(Loop {
-                    outer_scopes: self.scopes.len(),
-                    after_break: State::unreachable(),
-                    after_continue: State::unreachable(),
-                });
-                self.check_block(body)?;
-                let ended = self.loops.pop().expect("the loop pushed above");
-                let next = before.clone().join(std::mem::take(&mut self.state)).join(ended.after_continue);
-                let settled = next == before;
-                self.state = if settled { after.join(ended.after_break) } else { next };
-                if settled {
-                    break;
-                }
-            },
+                let is_endless = matches!(condition.kind, ExprKind::BoolLiteral(true));
+                self.check_loop(is_endless, |checker| checker.check_condition(condition), |checker| checker.check_statements(body))?;
+            }
+            Statement::ForEach { name, repeated, body, .. } => self.in_scope(|checker| {
+                let (item, loans) = match repeated {
+                    Repeated::List(list) => checker.borrow_repeated(list)?,
+                    Repeated::Range { start, end } => {
+                        checker.look_at(start)?;
+                        checker.look_at(end)?;
+                        (Type::Purna64, Loans::new())
+                    }
+                };
+                checker.temporaries.clear();
+                checker.check_loop(false, |_| Ok(()), |checker| {
+                    let var = checker.define(name, item.clone(), true);
+                    checker.state.held.insert(var, loans.clone());
+                    checker.check_statements(body)
+                })
+            })?,
             Statement::Break { .. } | Statement::Continue { .. } => {
                 let Some(outer_scopes) = self.loops.last().map(|around| around.outer_scopes) else { return Ok(()) };
                 let ended = self.scopes[outer_scopes..].concat();
@@ -486,6 +488,55 @@ impl<'a> Checker<'a> {
         }
         self.temporaries.clear();
         Ok(())
+    }
+
+    /// Checks a loop again and again, until another pass changes nothing.
+    /// `start` runs before every pass, and also before the loop ends by itself.
+    fn check_loop(
+        &mut self,
+        is_endless: bool,
+        start: impl Fn(&mut Self) -> Check,
+        body: impl Fn(&mut Self) -> Check,
+    ) -> Check {
+        loop {
+            let before = self.state.clone();
+            start(self)?;
+            let mut after = self.state.clone();
+            after.unreachable = is_endless;
+            self.loops.push(Loop {
+                outer_scopes: self.scopes.len(),
+                after_break: State::unreachable(),
+                after_continue: State::unreachable(),
+            });
+            self.in_scope(&body)?;
+            let ended = self.loops.pop().expect("the loop pushed above");
+            let next = before.clone().join(std::mem::take(&mut self.state)).join(ended.after_continue);
+            if next == before {
+                self.state = after.join(ended.after_break);
+                return Ok(());
+            }
+            self.state = next;
+        }
+    }
+
+    /// Borrows the list of a प्रत्येक until the current scope ends. Returns the
+    /// type of its items, and the references that an item may be or contain.
+    fn borrow_repeated(&mut self, list: &Expr) -> Check<(Type, Loans)> {
+        let ty = self.program.type_of(list);
+        let item = ty.repeated_item().unwrap_or(Type::Unknown);
+        let loans = self.borrow(list, false, list.span)?;
+        let borrower = self.define(TEMPORARY, Type::borrowed(ty.clone(), false), true);
+        self.state.held.insert(borrower, loans.clone());
+
+        let item_loans = match without_reference(ty) {
+            // Copied out of the list, and so independent of it.
+            Type::Soochi(inner) if matches!(**inner, Type::Reference(_)) => {
+                loans.iter().flat_map(|loan| self.held_by(loan.var)).collect()
+            }
+            _ if item.is_reference() => loans,
+            _ => Loans::new(),
+        };
+        Ok((item, item_loans))
     }
 
     fn check_return(&mut self, value: Option<&Expr>, span: Span) -> Check {

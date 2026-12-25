@@ -51,6 +51,8 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `anyathayadi` | `अन्यथायदि` | Else-if branch |
 | `anyatha` | `अन्यथा` | Else branch |
 | `yavat` | `यावत्` | While loop |
+| `pratyeka` | `प्रत्येक` | For-each loop |
+| `madhye` | `मध्ये` | "in" of a for-each loop |
 | `bhanga` | `भङ्ग` | Leave a loop (`break`) |
 | `anuvrtta` | `अनुवृत्त` | Next round of a loop (`continue`) |
 | `tatha` | `तथा` | Logical and |
@@ -212,7 +214,35 @@ The `यावत्` construct loops as long as the condition evaluates to `स
 इति
 ```
 
-### 7.3 तर्क-क्रियाः (Logic: `तथा` / `अथवा` / `नहि`)
+### 7.3 प्रत्येक-चक्रम् (For Each: `प्रत्येक`)
+`प्रत्येक … मध्ये` runs its body once for every item of a list:
+
+```sankode
+मान फलानि = ["आम्रम्", "कदली", "द्राक्षा"]।
+प्रत्येक फलम् मध्ये फलानि
+    मुद्रय(फलम्)।
+इति
+```
+
+With `..` it counts. The end is left out, so `०..सूची_दैर्घ्यम्(फलानि)` gives exactly the positions of a list:
+
+```sankode
+मान फलानि = ["आम्रम्", "कदली", "द्राक्षा"]।
+प्रत्येक सूचक मध्ये ०..सूची_दैर्घ्यम्(फलानि)
+    यदि सूचक == १
+        अनुवृत्त।
+    इति
+    मुद्रय(सूचक, ": ", फलानि[सूचक])।      ॥ ०: आम्रम्, २: द्राक्षा ॥
+इति
+```
+
+- The loop's variable is new in every round, cannot be changed, and ends with the loop.
+- Numbers and strings are copied out of the list. The list still owns its structures and inner lists, so the variable is a borrow (`ऋण`) of them.
+- The list stays borrowed until the loop ends, so the body cannot change or move it. To change a list while going through it, count its positions instead.
+- The list, or the two ends of the count, are worked out once, before the first round. If the end is not above the start, the body does not run.
+- `मध्ये` is special only in this place and can be used as a name elsewhere.
+
+### 7.4 तर्क-क्रियाः (Logic: `तथा` / `अथवा` / `नहि`)
 
 | क्रिया (Operator) | अर्थः (Meaning) | सत्यम् यदा (True when) |
 |---|---|---|

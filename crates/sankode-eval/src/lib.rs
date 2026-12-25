@@ -1,6 +1,6 @@
 use sankode_core::{
     format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, Expr, ExprKind, FunctionDecl, Program,
-    Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
+    Repeated, Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -269,9 +269,20 @@ impl Interpreter {
         result
     }
 
+    fn count_step(&mut self) -> Result<(), RuntimeError> {
+        self.step_count += 1;
+        match self.max_steps {
+            Some(max) if self.step_count > max => Err(RuntimeError::StepLimitExceeded(max)),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs statements in a scope of their own, until one leaves the block.
     fn execute_block(&mut self, body: &[Statement], env: &Rc<RefCell<Env>>) -> Result<Flow, RuntimeError> {
-        let block_env = Rc::new(RefCell::new(Env::with_parent(env.clone())));
+        self.execute_in(body, Rc::new(RefCell::new(Env::with_parent(env.clone()))))
+    }
+
+    fn execute_in(&mut self, body: &[Statement], block_env: Rc<RefCell<Env>>) -> Result<Flow, RuntimeError> {
         for stmt in body {
             match self.execute_statement(stmt, block_env.clone())? {
                 Flow::None => {}
@@ -286,13 +297,7 @@ impl Interpreter {
         stmt: &Statement,
         env: Rc<RefCell<Env>>,
     ) -> Result<Flow, RuntimeError> {
-        self.step_count += 1;
-        if let Some(max) = self.max_steps {
-            if self.step_count > max {
-                return Err(RuntimeError::StepLimitExceeded(max));
-            }
-        }
-
+        self.count_step()?;
         match stmt {
             Statement::VarDecl {
                 name,
@@ -374,6 +379,41 @@ impl Interpreter {
                     }
 
                     match self.execute_block(body, &env)? {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                }
+                Ok(Flow::None)
+            }
+            Statement::ForEach { name, repeated, body, .. } => {
+                let (list, numbers) = match repeated {
+                    Repeated::List(list) => match self.eval_expr(list, env.clone())? {
+                        Value::List(list) => {
+                            // Later changes to the list do not change how often the body runs.
+                            let count = list.borrow().len() as i64;
+                            (Some(list), 0..count)
+                        }
+                        _ => return Err(RuntimeError::TypeMismatch("सूची अपेक्षिता".to_string())),
+                    },
+                    Repeated::Range { start, end } => {
+                        let start = self.eval_expr(start, env.clone())?;
+                        let end = self.eval_expr(end, env.clone())?;
+                        match (start, end) {
+                            (Value::Integer(start), Value::Integer(end)) => (None, start..end),
+                            _ => return Err(RuntimeError::TypeMismatch("पूर्ण६४ अपेक्षितम्".to_string())),
+                        }
+                    }
+                };
+                for number in numbers {
+                    self.count_step()?;
+                    let item = match &list {
+                        Some(list) => list.borrow()[number as usize].clone(),
+                        None => Value::Integer(number),
+                    };
+                    let mut block_env = Env::with_parent(env.clone());
+                    block_env.define(name.clone(), item, false);
+                    match self.execute_in(body, Rc::new(RefCell::new(block_env)))? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -1075,6 +1115,17 @@ mod tests {
             }
             _ => panic!("Expected StepLimitExceeded error"),
         }
+    }
+
+    #[test]
+    fn test_counting_without_a_body_is_limited() {
+        let code = "क्रिया मुख्य() -> रिक्त\nप्रत्येक क मध्ये ०..९२२३३७२०३६८५४७७५८०७\nइति\nइति\n";
+        let program = Parser::new(Lexer::new(code).tokenize().unwrap()).parse_program().unwrap();
+
+        let mut interp = Interpreter::new();
+        interp.max_steps = Some(100);
+        interp.load_program(&program);
+        assert_eq!(interp.run_main(), Err(RuntimeError::StepLimitExceeded(100)));
     }
 
     #[test]
