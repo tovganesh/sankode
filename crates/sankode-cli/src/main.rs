@@ -280,8 +280,8 @@ fn run_repl() {
                 let _ = rl.add_history_entry(line.as_str());
 
                 // Wrap statement in main if needed or evaluate line
-                let is_constant = trimmed.split_whitespace().next() == Some("स्थिर");
-                let wrapped = if !trimmed.starts_with("क्रिया") && !is_constant {
+                let is_declaration = matches!(trimmed.split_whitespace().next(), Some("स्थिर" | "विकल्प"));
+                let wrapped = if !trimmed.starts_with("क्रिया") && !is_declaration {
                     format!("क्रिया मुख्य() -> रिक्त\n{}\nइति", trimmed)
                 } else {
                     trimmed.to_string()
@@ -290,11 +290,11 @@ fn run_repl() {
                 let mut lexer = Lexer::new(&wrapped);
                 match lexer.tokenize() {
                     Ok(tokens) => {
-                        let mut parser = Parser::new(tokens);
+                        let mut parser = Parser::new(tokens).with_enums(interpreter.enums.keys().cloned());
                         match parser.parse_program() {
                             Ok(prog) => {
                                 interpreter.load_program(&prog);
-                                let result = if is_constant {
+                                let result = if is_declaration {
                                     interpreter.define_constants()
                                 } else {
                                     interpreter.run_main().map(|_| ())

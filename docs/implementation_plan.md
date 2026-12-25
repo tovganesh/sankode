@@ -72,6 +72,7 @@ To maintain clarity and adhere to the principle of *lāghava* (minimality), Sank
 | `स्थिर` | Sthira | Compile-time constant | `const` |
 | `संरचना` | Saṁracanā | Struct / Product data type | `struct` / `class` |
 | `विकल्प` | Vikalpa | Sum type / Enumeration | `enum` |
+| `परीक्ष्य` | Parikshya | Runs the branch (`यदा`) of an enum's choice | `match` |
 | `गुण` | Guṇa | Trait / Interface contract | `trait` / `Protocol` |
 | `विधान` | Vidhāna | Implementation block | `impl` |
 | `यदि` | Yadi | Conditional branch | `if` |

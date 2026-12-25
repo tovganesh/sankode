@@ -261,6 +261,7 @@ fn is_uncounted(expr: &Expr) -> bool {
         ExprKind::Unary { .. } => true,
         ExprKind::Binary { op: BinaryOp::Add, left, right } => is_uncounted(left) && is_uncounted(right),
         ExprKind::Binary { .. } => true,
+        ExprKind::Choice { fields, .. } => fields.is_empty(),
         ExprKind::Call { callee, .. } => matches!(
             callee.as_str(),
             "मुद्रय" | "अंशाङ्क" | "पूर्णाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम"
@@ -278,6 +279,10 @@ fn is_assigned(name: &str, body: &[Statement]) -> bool {
             is_assigned(name, then_branch) || else_branch.as_ref().is_some_and(|body| is_assigned(name, body))
         }
         Statement::While { body, .. } | Statement::ForEach { body, .. } => is_assigned(name, body),
+        Statement::Match { branches, otherwise, .. } => {
+            branches.iter().any(|branch| is_assigned(name, &branch.body))
+                || otherwise.as_ref().is_some_and(|body| is_assigned(name, body))
+        }
         _ => false,
     })
 }
@@ -290,7 +295,7 @@ fn contains_call(expr: &Expr) -> bool {
         ExprKind::FieldAccess { target, .. } => contains_call(target),
         ExprKind::Index { target, index } => contains_call(target) || contains_call(index),
         ExprKind::ArrayLiteral(items) => items.iter().any(contains_call),
-        ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| contains_call(e)),
+        ExprKind::StructInit { fields, .. } | ExprKind::Choice { fields, .. } => fields.iter().any(|(_, e)| contains_call(e)),
         ExprKind::DevanagariInteger(..)
         | ExprKind::DevanagariFloat(..)
         | ExprKind::StringLiteral(_)
@@ -369,7 +374,8 @@ impl CodeGenerator {
                 TopLevelItem::Statement(stmt) => {
                     top_stmts.push(stmt.clone());
                 }
-                TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
+                // `kinds` has the enums.
+                TopLevelItem::Enum(_) | TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
             }
         }
 
@@ -381,6 +387,7 @@ impl CodeGenerator {
             out.push_str(&format!("    TAG_{} = {},\n", mangle_ident(name), tag_counter));
             tag_counter += 1;
         }
+        out.push_str(&format!("    TAG_FIRST_CHOICE = {},\n", self.first_choice_tag()));
         out.push_str("};\n\n");
 
         // 2. Forward Declarations for Structs
@@ -441,7 +448,7 @@ impl CodeGenerator {
                 let mut params = Vec::new();
                 for p in &m.params {
                     if p.name == "स्व" {
-                        params.push(format!("{}* _self", struct_m));
+                        params.push(self.self_parameter(st_name));
                     } else {
                         let kind = kinds.next().unwrap_or(Kind::Any);
                         params.push(format!("{} {}", c_type(kind), mangle_ident(&p.name)));
@@ -452,16 +459,32 @@ impl CodeGenerator {
         }
         out.push_str("\n");
 
-        // 6. Struct names and printing, with fields in name order
-        out.push_str("/* === Struct Printing === */\n");
-        out.push_str("static const char* const snk_struct_names[] = { \"\"");
-        for name in self.struct_defs.keys() {
-            out.push_str(&format!(", {}", c_string(name)));
+        // 6. Names of structs and choices, and printing, with the fields of a struct in name order
+        out.push_str("/* === Struct and Choice Printing === */\n");
+        let choices = || self.kinds.enums.iter().flat_map(|e| e.choices.iter().map(move |choice| (e, choice)));
+        let names: Vec<(&str, &str)> = self
+            .struct_defs
+            .keys()
+            .map(|name| (name.as_str(), name.as_str()))
+            .chain(choices().map(|(declared, choice)| (declared.name.as_str(), choice.name.as_str())))
+            .collect();
+        for (array, of_type) in [("snk_names", false), ("snk_type_names", true)] {
+            let texts = names.iter().map(|(ty, name)| c_string(if of_type { ty } else { name }));
+            let texts: Vec<String> = std::iter::once("\"\"".to_string()).chain(texts).collect();
+            out.push_str(&format!("static const char* const {}[] = {{ {} }};\n", array, texts.join(", ")));
         }
-        out.push_str(" };\n");
         out.push_str("static void snk_buf_struct(SnkBuf* b, SnkValue v) {\n");
-        out.push_str("    snk_buf_text(b, snk_struct_names[v.type_tag]);\n    snk_buf_text(b, \"(\");\n");
+        out.push_str("    snk_buf_text(b, snk_names[v.type_tag]);\n    if (v.type == SNK_CHOICE) return;\n    snk_buf_text(b, \"(\");\n");
         out.push_str("    switch (v.type_tag) {\n");
+        for (tag, (_, choice)) in choices().enumerate().filter(|(_, (_, choice))| !choice.fields.is_empty()) {
+            out.push_str(&format!("        case {}:\n", self.first_choice_tag() + tag));
+            for (i, field) in choice.fields.iter().enumerate() {
+                let label = format!("{}{}: ", if i > 0 { ", " } else { "" }, field.name);
+                out.push_str(&format!("            snk_buf_text(b, {});\n", c_string(&label)));
+                out.push_str(&format!("            snk_buf_value(b, snk_choice_value(v, {}));\n", i));
+            }
+            out.push_str("            break;\n");
+        }
         for (name, st) in &self.struct_defs {
             let sm = mangle_ident(name);
             let mut field_names: Vec<&str> = st.fields.iter().map(|f| f.name.as_str()).collect();
@@ -475,6 +498,8 @@ impl CodeGenerator {
             out.push_str("            break;\n");
         }
         out.push_str("        default: break;\n    }\n    snk_buf_text(b, \")\");\n}\n\n");
+
+        out.push_str(CHOICE_RUNTIME);
 
         // 7. Field and Method Dispatchers
         out.push_str("/* === Field Dispatchers === */\n");
@@ -494,7 +519,7 @@ impl CodeGenerator {
                 set_cases.push_str(&format!("        case TAG_{}: snk_replace(&(({}*)target.as.ptr)->{}, value); return;\n", sm, sm, fm));
             }
             let missing = format!(
-                "    if (target.type == SNK_PTR) snk_fail(\"अज्ञातः चरः (Undefined variable) '%s'\", {});\n    snk_type_error(\"संरचनायाः क्षेत्रं न लब्धम् (Expected struct for field access)\");\n",
+                "    if (snk_is_struct(target)) snk_fail(\"अज्ञातः चरः (Undefined variable) '%s'\", {});\n    snk_type_error(\"संरचनायाः क्षेत्रं न लब्धम् (Expected struct for field access)\");\n",
                 c_string(fname)
             );
             out.push_str(&format!(
@@ -531,15 +556,18 @@ impl CodeGenerator {
                     .enumerate()
                     .map(|(i, kind)| format!(", {}", unboxed(&format!("a{}", i), kind)))
                     .collect();
-                let call = Operand {
-                    code: format!("{}_{}(({}*)target.as.ptr{})", sm, mm, sm, args),
-                    kind: self.kinds.result(body),
+                let tags = self.choice_tags(st_name);
+                let (cases, receiver) = if tags.is_empty() {
+                    (format!("case TAG_{}: ", sm), format!("({}*)target.as.ptr", sm))
+                } else {
+                    (tags.map(|tag| format!("case {}: ", tag)).collect(), "target".to_string())
                 };
-                out.push_str(&format!("        case TAG_{}: return {};\n", sm, call.boxed()));
+                let call = Operand { code: format!("{}_{}({}{})", sm, mm, receiver, args), kind: self.kinds.result(body) };
+                out.push_str(&format!("        {}return {};\n", cases, call.boxed()));
             }
             out.push_str("    }\n");
             out.push_str(&format!(
-                "    if (target.type == SNK_PTR) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", snk_struct_names[target.type_tag], {});\n",
+                "    if (target.type == SNK_PTR || target.type == SNK_CHOICE) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", snk_type_names[target.type_tag], {});\n",
                 c_string(mname)
             ));
             out.push_str("    snk_type_error(\"विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)\");\n");
@@ -626,6 +654,32 @@ int main(int argc, char** argv) {{
         Ok(format!("{}/* === Texts === */\n{}\n{}", declarations, self.literals, out))
     }
 
+    /// The first tag after those of the structures. Every choice of every enum has its own.
+    fn first_choice_tag(&self) -> usize {
+        self.struct_defs.len() + 1
+    }
+
+    /// The tags of an enum's choices, in the order they are declared, or none if it is no enum.
+    fn choice_tags(&self, enum_name: &str) -> std::ops::Range<usize> {
+        let mut first = self.first_choice_tag();
+        for declared in &self.kinds.enums {
+            let end = first + declared.choices.len();
+            if declared.name == enum_name {
+                return first..end;
+            }
+            first = end;
+        }
+        0..0
+    }
+
+    fn self_parameter(&self, parent: &str) -> String {
+        if self.choice_tags(parent).is_empty() {
+            format!("{}* _self", mangle_ident(parent))
+        } else {
+            "SnkValue _self".to_string()
+        }
+    }
+
     fn gen_function(&mut self, func: &FunctionDecl, parent_struct: Option<&str>) -> Result<String, CodegenError> {
         let prev_struct = self.current_struct.clone();
         self.current_struct = parent_struct.map(|s| s.to_string());
@@ -647,8 +701,7 @@ int main(int argc, char** argv) {{
         let mut params = Vec::new();
         for p in &func.params {
             if p.name == "स्व" {
-                let st_name = parent_struct.unwrap_or("void");
-                params.push(format!("{}* _self", mangle_ident(st_name)));
+                params.push(self.self_parameter(parent_struct.unwrap_or("void")));
             } else {
                 let kind = self.kinds.variable(self.body, &p.name);
                 params.push(format!("{} {}", c_type(kind), self.declare_local(&p.name)));
@@ -683,19 +736,19 @@ int main(int argc, char** argv) {{
     }
 
     fn gen_block(&mut self, body: &[Statement], indent: usize) -> Result<String, CodegenError> {
-        self.gen_block_with(None, body, indent)
+        self.gen_block_with(Vec::new(), body, indent)
     }
 
-    /// Generates a block that may begin with a variable of its own, given with its value.
+    /// Generates a block that may begin with variables of its own, given with their values.
     fn gen_block_with(
         &mut self,
-        variable: Option<(&str, Operand)>,
+        variables: Vec<(&str, Operand)>,
         body: &[Statement],
         indent: usize,
     ) -> Result<String, CodegenError> {
         self.scopes.push(Scope::default());
         let mut s = String::new();
-        if let Some((name, value)) = variable {
+        for (name, value) in variables {
             s.push_str(&self.gen_declaration(name, value, &"    ".repeat(indent)));
         }
         for stmt in body {
@@ -787,6 +840,9 @@ int main(int argc, char** argv) {{
             Statement::ForEach { name, repeated, body, .. } => {
                 self.gen_for_each(name, repeated, body, indent, &mut pre)?
             }
+            Statement::Match { value, branches, otherwise, .. } => {
+                self.gen_match(value, branches, otherwise.as_deref(), indent, &mut pre)?
+            }
             Statement::Break { .. } | Statement::Continue { .. } => {
                 let outer_scopes = *self.loops.last().expect("the parser allows these only in a loop");
                 let word = if matches!(stmt, Statement::Break { .. }) { "break" } else { "continue" };
@@ -867,11 +923,60 @@ int main(int argc, char** argv) {{
 
         self.scopes.push(scope);
         self.loops.push(self.scopes.len());
-        let body = self.gen_block_with(Some((name, item)), body, indent + 1)?;
+        let body = self.gen_block_with(vec![(name, item)], body, indent + 1)?;
         self.loops.pop();
         let scope = self.scopes.pop().expect("the scope pushed above");
         let head = format!("for (int64_t {} = {}; {} < {}; {}++)", i, first, i, end, i);
         Ok(format!("{}{} {{\n{}{}}}\n{}", pad, head, body, pad, drops(&scope.held, &pad)))
+    }
+
+    /// Generates a परीक्ष्य. Its value is worked out in `pre`, and held until it
+    /// ends. A C `switch` would catch the `break` of a loop around it.
+    fn gen_match(
+        &mut self,
+        value: &Expr,
+        branches: &[Branch],
+        otherwise: Option<&[Statement]>,
+        indent: usize,
+        pre: &mut String,
+    ) -> Result<String, CodegenError> {
+        let pad = "    ".repeat(indent);
+        let value_c = self.gen_use(value, Use::Take, pre)?.boxed();
+        let (value, tag) = (self.fresh_name("m"), self.fresh_name("g"));
+        pre.push_str(&format!("{}SnkValue {} = {};\n", pad, value, value_c));
+        pre.push_str(&format!("{}int32_t {} = snk_choice_tag({});\n", pad, tag, value));
+        let temporaries = std::mem::take(&mut self.temporaries);
+        pre.push_str(&drops(&temporaries, &pad));
+
+        self.scopes.push(Scope { held: vec![value.clone()], ..Scope::default() });
+        // The value has one of these types. Its branches nearly always fit just one enum.
+        let enums = self.kinds.matched_enums(branches);
+        let any = |tests: Vec<String>| if tests.is_empty() { "false".to_string() } else { tests.join(" || ") };
+        let mut s = pad.clone();
+        for branch in branches {
+            let tests = enums.iter().map(|declared| {
+                let index = declared.choices.iter().position(|choice| choice.name == branch.choice);
+                let first = self.choice_tags(&declared.name).start;
+                format!("{} == {}", tag, first + index.expect("every branch fits"))
+            });
+            let test = any(tests.collect());
+            let part = |i| Operand { code: format!("snk_keep(snk_choice_value({}, {}))", value, i), kind: Kind::Any };
+            let names = branch.names.iter().enumerate().map(|(i, name)| (name.as_str(), part(i))).collect();
+            let body = self.gen_block_with(names, &branch.body, indent + 1)?;
+            s.push_str(&format!("if ({}) {{\n{}{}}} else ", test, body, pad));
+        }
+        if let Some(otherwise) = otherwise {
+            let tests = enums.iter().map(|declared| {
+                let tags = self.choice_tags(&declared.name);
+                format!("({} >= {} && {} < {})", tag, tags.start, tag, tags.end)
+            });
+            let test = any(tests.collect());
+            let body = self.gen_block(otherwise, indent + 1)?;
+            s.push_str(&format!("if ({}) {{\n{}{}}} else ", test, body, pad));
+        }
+        s.push_str(&format!("snk_no_branch({});\n", tag));
+        let scope = self.scopes.pop().expect("the scope pushed above");
+        Ok(s + &drops(&scope.held, &pad))
     }
 
     /// C names of what the innermost scopes hold, leaving out the first `outer_scopes`.
@@ -982,6 +1087,7 @@ int main(int argc, char** argv) {{
                     return self.gen_expr(&value, pre);
                 }
                 let code = match &self.current_struct {
+                    Some(st) if id == "स्व" && !self.choice_tags(st).is_empty() => "_self".to_string(),
                     Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
                     _ => self.variable_name(id),
                 };
@@ -1118,24 +1224,25 @@ int main(int argc, char** argv) {{
                 }
             }
             ExprKind::StructInit { name, fields } => {
-                // Evaluate in the order written, then pass in the order declared.
-                let operands: Vec<_> = fields.iter().map(|(_, value)| (value, Use::Take)).collect();
-                let values = boxed(self.gen_operands(&operands, pre)?);
-                let ordered = match self.struct_defs.get(name) {
-                    Some(st) => st
-                        .fields
-                        .iter()
-                        .map(|decl| {
-                            fields
-                                .iter()
-                                .position(|(fname, _)| *fname == decl.name)
-                                .map(|i| values[i].clone())
-                                .unwrap_or_else(|| "snk_val_unit()".to_string())
-                        })
-                        .collect(),
-                    None => values,
-                };
+                let declared = self.struct_defs.get(name).map_or(Vec::new(), |st| st.fields.clone());
+                let ordered = self.gen_fields(fields, &declared, pre)?;
                 new_value(Kind::Any, format!("snk_create_{}({})", mangle_ident(name), ordered.join(", ")))
+            }
+            ExprKind::Choice { enum_name, choice, fields } => {
+                let find = |(i, declared): (usize, &EnumDecl)| {
+                    let position = declared.choices.iter().position(|c| declared.name == *enum_name && c.name == *choice)?;
+                    let plain_enum = if declared.is_plain() { i + 1 } else { 0 };
+                    Some((plain_enum, position, declared.choices[position].fields.clone()))
+                };
+                let found = self.kinds.enums.iter().enumerate().find_map(find);
+                let (plain_enum, position, declared) = found
+                    .ok_or_else(|| CodegenError::General(format!("unknown choice '{}.{}'", enum_name, choice)))?;
+                let tag = self.choice_tags(enum_name).start + position;
+                if declared.is_empty() {
+                    return new_value(Kind::Any, format!("snk_val_choice({}, {})", tag, plain_enum));
+                }
+                let values = self.gen_fields(fields, &declared, pre)?;
+                new_value(Kind::Any, format!("snk_choice_of({}, {})", tag, c_array(&values)))
             }
             ExprKind::Borrow { expr: inner, .. } => self.gen_expr(inner, pre),
             ExprKind::ArrayLiteral(elements) => {
@@ -1151,6 +1258,23 @@ int main(int argc, char** argv) {{
                 Ok(Generated { code, held: Held::Elsewhere, kind: Kind::Any })
             }
         }
+    }
+
+    /// Generates the values of a structure or choice. They are evaluated in the
+    /// order written, and returned in the order declared.
+    fn gen_fields(
+        &mut self,
+        fields: &[(String, Expr)],
+        declared: &[FieldDecl],
+        pre: &mut String,
+    ) -> Result<Vec<String>, CodegenError> {
+        let operands: Vec<_> = fields.iter().map(|(_, value)| (value, Use::Take)).collect();
+        let values = boxed(self.gen_operands(&operands, pre)?);
+        let value_of = |decl: &FieldDecl| match fields.iter().position(|(name, _)| *name == decl.name) {
+            Some(i) => values[i].clone(),
+            None => "snk_val_unit()".to_string(),
+        };
+        Ok(declared.iter().map(value_of).collect())
     }
 
     /// Generates `तथा` or `अथवा` as a C `bool`. The right operand, with all that
@@ -1368,6 +1492,19 @@ pub fn compile_program_to_binary(program: &Program, output_exe: &Path) -> Result
     compile_to_binary(&c_code, output_exe, None)
 }
 
+/// Needs the names and tags of the program's structures and choices.
+const CHOICE_RUNTIME: &str = r#"
+static inline bool snk_is_struct(SnkValue v) { return v.type == SNK_PTR && v.type_tag < TAG_FIRST_CHOICE; }
+static inline int32_t snk_choice_tag(SnkValue v) {
+    if (v.type == SNK_CHOICE || (v.type == SNK_PTR && v.type_tag >= TAG_FIRST_CHOICE)) return v.type_tag;
+    snk_type_error("विकल्प-मानम् अपेक्षितम् (Expected a choice)");
+}
+SNK_NORETURN static inline void snk_no_branch(int32_t tag) {
+    snk_fail("अमान्या क्रिया (Type mismatch / Invalid operation): '%s' इत्यस्मै शाखा न युज्यते (No branch fits the value)", snk_names[tag]);
+}
+
+"#;
+
 pub const C_RUNTIME: &str = r#"
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
@@ -1399,7 +1536,8 @@ typedef enum {
     SNK_INT,
     SNK_FLOAT,
     SNK_BOOL,
-    SNK_STR,
+    SNK_CHOICE, /* a choice without values */
+    SNK_STR, /* this and the following are counted */
     SNK_LIST,
     SNK_PTR
 } SnkType;
@@ -1430,7 +1568,8 @@ struct SnkValue {
     } as;
 };
 
-/* A structure is this header and then its fields, each one a SnkValue. */
+/* A structure, or a choice with values, is this header and then its fields, each
+   one a SnkValue. */
 typedef struct {
     int64_t count;
     int32_t tag;
@@ -1624,6 +1763,21 @@ static inline SnkValue snk_val_literal(char* s) { SnkValue v; v.type = SNK_STR; 
 static inline SnkValue snk_val_list(SnkList* l) { SnkValue v; v.type = SNK_LIST; v.type_tag = 0; v.as.list = l; return v; }
 static inline SnkValue snk_val_ptr(void* p, int32_t tag) { SnkValue v; v.type = SNK_PTR; v.type_tag = tag; v.as.ptr = p; return v; }
 
+/* A choice of an enum. If none of the enum's choices has values, plain_enum is
+   its number, and otherwise 0. */
+static inline SnkValue snk_val_choice(int32_t tag, int64_t plain_enum) { SnkValue v; v.type = SNK_CHOICE; v.type_tag = tag; v.as.i = plain_enum; return v; }
+/* Takes over the values */
+static inline SnkValue snk_choice_of(int32_t tag, int32_t count, const SnkValue* values) {
+    SnkStruct* made = (SnkStruct*)snk_alloc(sizeof(SnkStruct) + (size_t)count * sizeof(SnkValue));
+    snk_made();
+    made->count = 1;
+    made->tag = tag;
+    made->field_count = count;
+    memcpy(made + 1, values, (size_t)count * sizeof(SnkValue));
+    return snk_val_ptr(made, tag);
+}
+static inline SnkValue snk_choice_value(SnkValue v, int32_t i) { return ((SnkValue*)(void*)((SnkStruct*)v.as.ptr + 1))[i]; }
+
 /* Conditions: only booleans and integers can be true */
 static inline bool snk_to_bool(SnkValue v) {
     if (v.type == SNK_BOOL) return v.as.b;
@@ -1687,6 +1841,7 @@ static void snk_buf_value(SnkBuf* b, SnkValue v) {
             }
             snk_buf_text(b, "]");
             break;
+        case SNK_CHOICE:
         case SNK_PTR: snk_buf_struct(b, v); break;
     }
 }
@@ -1862,6 +2017,7 @@ static inline SnkValue snk_eq(SnkValue a, SnkValue b) {
     if (SNK_BOTH(SNK_FLOAT)) return snk_val_bool(a.as.f == b.as.f);
     if (SNK_BOTH(SNK_STR)) return snk_val_bool(strcmp(a.as.s, b.as.s) == 0);
     if (SNK_BOTH(SNK_BOOL)) return snk_val_bool(a.as.b == b.as.b);
+    if (SNK_BOTH(SNK_CHOICE) && a.as.i != 0 && a.as.i == b.as.i) return snk_val_bool(a.type_tag == b.type_tag);
     snk_type_error(SNK_BAD_OPERANDS);
 }
 static inline SnkValue snk_ne(SnkValue a, SnkValue b) { return snk_val_bool(!snk_eq(a, b).as.b); }

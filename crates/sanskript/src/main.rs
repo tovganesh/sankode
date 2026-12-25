@@ -148,7 +148,7 @@ fn run_repl(mut ime_enabled: bool) {
                 let mut lexer = Lexer::new(&with_danda);
                 match lexer.tokenize() {
                     Ok(tokens) => {
-                        let mut parser = Parser::new(tokens);
+                        let mut parser = Parser::new(tokens).with_enums(interpreter.enums.keys().cloned());
                         match parser.parse_program() {
                             Ok(prog) => {
                                 // Execute program incrementally into persistent global environment
@@ -172,6 +172,10 @@ fn run_repl(mut ime_enabled: bool) {
                                         sankode_core::TopLevelItem::Struct(s) => {
                                             println!("{} {}", "संरचना संदृष्टा:".green(), s.name);
                                             interpreter.structs.insert(s.name.clone(), s);
+                                        }
+                                        sankode_core::TopLevelItem::Enum(declared) => {
+                                            println!("{} {}", "विकल्पः संदृष्टः:".green(), declared.name);
+                                            interpreter.enums.insert(declared.name.clone(), declared);
                                         }
                                         sankode_core::TopLevelItem::Impl(imp) => {
                                             println!("{} {}", "विधानं संदृष्टम्:".green(), imp.target);

@@ -53,6 +53,9 @@ You can write Sankode using any standard Devanagari keyboard (InScript or Google
 | `anyatha` | `अन्यथा` | Else branch |
 | `yavat` | `यावत्` | While loop |
 | `pratyeka` | `प्रत्येक` | For-each loop |
+| `vikalpa` | `विकल्प` | Enum |
+| `parikshya` | `परीक्ष्य` | Match on an enum |
+| `yada` | `यदा` | Branch of a match |
 | `madhye` | `मध्ये` | "in" of a for-each loop |
 | `bhanga` | `भङ्ग` | Leave a loop (`break`) |
 | `anuvrtta` | `अनुवृत्त` | Next round of a loop (`continue`) |
@@ -336,6 +339,47 @@ Fields are initialized using named fields (`क्षेत्र: मान`):
     मुद्रय("नूतन-स्थानम् = ", ब)।
 इति
 ```
+
+### 8.4 Enums (`विकल्प`)
+
+A value of a `विकल्प` type is exactly one of the listed choices. A choice can have values of its own, with a name and a type for each:
+
+```sankode
+विकल्प आकृतिः
+    वृत्तम्(त्रिज्या: अंश६४)।
+    आयतः(दीर्घता: अंश६४, विस्तारः: अंश६४)।
+    बिन्दुः।
+इति
+```
+
+A choice is written with the name of its enum in front, and `परीक्ष्य` runs the branch (`यदा`) of the choice it finds:
+
+```sankode
+क्रिया क्षेत्रफलम्(आ: ऋण आकृतिः) -> अंश६४
+    परीक्ष्य आ
+    यदा वृत्तम्(त्रि)
+        प्रति ३.१४ * त्रि * त्रि।
+    यदा आयतः(दी, वि)
+        प्रति दी * वि।
+    यदा बिन्दुः
+        प्रति ०.०।
+    इति
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान आकृतयः = [आकृतिः.वृत्तम्(त्रिज्या: २.०), आकृतिः.आयतः(दीर्घता: ३.०, विस्तारः: ४.०), आकृतिः.बिन्दुः]।
+    प्रत्येक आ मध्ये आकृतयः
+        मुद्रय(आ, " ", क्षेत्रफलम्(आ))।
+    इति
+इति
+```
+
+- **Every choice needs a branch**, or there must be an `अन्यथा` for the rest. The compiler names the choices that are missing.
+- The names after a choice stand for its values, in the order they are declared. Name all of them, or leave out the parentheses if the branch needs none.
+- Numbers and strings are copied into these names. Lists, structures and other enums are lent, as in `प्रत्येक`, so the examined variable cannot be changed or moved in that branch.
+- **An enum without any values**, such as `विकल्प दिक्` with `उत्तरा।` and `दक्षिणा।`, is copied like a number, and can be compared with `==` and `!=`. All others have one owner, and are told apart with `परीक्ष्य`.
+- An enum can contain itself, which makes trees and chains possible, and can have methods in a `विधान`.
+- The name of an enum cannot also be the name of a variable, constant or structure. `यदा` has its meaning only in front of a choice, and stays usable as a name.
 
 ---
 

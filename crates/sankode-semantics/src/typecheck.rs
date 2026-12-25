@@ -1,6 +1,7 @@
 use crate::types::Type;
 use sankode_core::{
-    BinaryOp, ConstantDecl, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem, UnaryOp,
+    BinaryOp, Branch, ConstantDecl, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem,
+    TypeAnnotation, UnaryOp,
 };
 use sankode_eval::{constant_values, ConstantError, Value};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,10 @@ pub enum TypeError {
     MissingReturn { name: String, expected: String, span: Span },
     #[error("सीमातिक्रमः (Literal out of range): '{value}' '{ty}' प्रकारे न माति (does not fit) at {span}")]
     LiteralOutOfRange { value: String, ty: String, span: Span },
+    #[error("अज्ञातः विकल्पः (Unknown choice) '{enum_name}.{choice}' at {span}")]
+    UndefinedChoice { enum_name: String, choice: String, span: Span },
+    #[error("शाखाभावः (Missing branch): '{enum_name}' इत्यस्य {missing}, अन्यथा वा अपेक्षितम् (add these choices or an अन्यथा) at {span}")]
+    MissingBranch { enum_name: String, missing: String, span: Span },
     #[error("{0}")]
     Constant(#[from] ConstantError),
 }
@@ -58,6 +63,38 @@ pub struct StructInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub is_plain: bool,
+    /// Each choice with its fields, all in the order they are declared.
+    pub choices: Vec<(String, Vec<(String, Type)>)>,
+}
+
+type Enums = HashMap<String, EnumInfo>;
+
+/// The fields of a choice, or `None` if there is no such choice.
+fn choice_fields<'e>(enums: &'e Enums, enum_name: &str, choice: &str) -> Option<&'e [(String, Type)]> {
+    enums.get(enum_name)?.choices.iter().find(|(name, _)| name == choice).map(|(_, fields)| &fields[..])
+}
+
+/// The type an annotation stands for, with the enums among the names found.
+fn annotated_type(ann: &TypeAnnotation, enums: &Enums) -> Type {
+    fn resolve(ty: Type, enums: &Enums) -> Type {
+        let inside = |inner: Box<Type>| Box::new(resolve(*inner, enums));
+        match ty {
+            Type::Struct(name) => match enums.get(&name) {
+                Some(info) => Type::Enum { name, is_plain: info.is_plain },
+                None => Type::Struct(name),
+            },
+            Type::Reference(inner) => Type::Reference(inside(inner)),
+            Type::MutReference(inner) => Type::MutReference(inside(inner)),
+            Type::Soochi(inner) => Type::Soochi(inside(inner)),
+            other => other,
+        }
+    }
+    resolve(Type::from_annotation(ann), enums)
+}
+
+#[derive(Debug, Clone)]
 pub struct FuncSignature {
     pub params: Vec<Type>,
     pub return_type: Type,
@@ -68,6 +105,7 @@ pub struct TypeChecker {
     functions: HashMap<String, FuncSignature>,
     builtins: HashSet<String>,
     structs: HashMap<String, StructInfo>,
+    enums: Enums,
     methods: HashMap<(String, String), FuncSignature>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_return_type: Type,
@@ -76,19 +114,31 @@ pub struct TypeChecker {
 
 /// Whether a value of type `ty` can contain a reference. A सूची of unnamed type
 /// never does, because the type checker keeps references out of it.
-fn holds_references(ty: &Type, structs: &HashMap<String, StructInfo>) -> bool {
-    fn visit<'a>(ty: &'a Type, structs: &'a HashMap<String, StructInfo>, seen: &mut HashSet<&'a str>) -> bool {
+fn holds_references(ty: &Type, structs: &HashMap<String, StructInfo>, enums: &Enums) -> bool {
+    fn visit<'a>(
+        ty: &'a Type,
+        structs: &'a HashMap<String, StructInfo>,
+        enums: &'a Enums,
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
         match ty {
             Type::Reference(_) | Type::MutReference(_) => true,
-            Type::Soochi(element) => visit(element, structs, seen),
+            Type::Soochi(element) => visit(element, structs, enums, seen),
             Type::Struct(name) => {
                 seen.insert(name)
-                    && structs.get(name).is_some_and(|info| info.fields.values().any(|field| visit(field, structs, seen)))
+                    && structs.get(name).is_some_and(|info| info.fields.values().any(|field| visit(field, structs, enums, seen)))
+            }
+            Type::Enum { name, .. } => {
+                seen.insert(name)
+                    && enums.get(name).is_some_and(|info| {
+                        let mut fields = info.choices.iter().flat_map(|(_, fields)| fields);
+                        fields.any(|(_, field)| visit(field, structs, enums, seen))
+                    })
             }
             _ => false,
         }
     }
-    visit(ty, structs, &mut HashSet::new())
+    visit(ty, structs, enums, &mut HashSet::new())
 }
 
 /// A program that passed the type checker, with what the checker found out.
@@ -99,6 +149,7 @@ pub struct TypedProgram<'a> {
     functions: HashMap<String, FuncSignature>,
     builtins: HashSet<String>,
     structs: HashMap<String, StructInfo>,
+    enums: Enums,
     methods: HashMap<(String, String), FuncSignature>,
 }
 
@@ -124,7 +175,16 @@ impl TypedProgram<'_> {
     }
 
     pub fn holds_references(&self, ty: &Type) -> bool {
-        holds_references(ty, &self.structs)
+        holds_references(ty, &self.structs, &self.enums)
+    }
+
+    /// The fields of a choice of an enum, in the order they are declared.
+    pub fn choice_fields(&self, enum_name: &str, choice: &str) -> &[(String, Type)] {
+        choice_fields(&self.enums, enum_name, choice).unwrap_or(&[])
+    }
+
+    pub fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
+        annotated_type(ann, &self.enums)
     }
 }
 
@@ -175,6 +235,10 @@ fn always_returns(body: &[Statement]) -> bool {
         Statement::If { then_branch, else_branch: Some(else_branch), .. } => {
             always_returns(then_branch) && always_returns(else_branch)
         }
+        // A परीक्ष्य without अन्यथा has a branch for every choice.
+        Statement::Match { branches, otherwise, .. } => {
+            branches.iter().all(|branch| always_returns(&branch.body)) && otherwise.as_ref().map_or(true, |body| always_returns(body))
+        }
         // Only a return or a भङ्ग leaves this loop.
         Statement::While { condition, body, .. } => {
             matches!(condition.kind, ExprKind::BoolLiteral(true)) && !has_break(body)
@@ -189,6 +253,9 @@ fn has_break(body: &[Statement]) -> bool {
         Statement::Break { .. } => true,
         Statement::If { then_branch, else_branch, .. } => {
             has_break(then_branch) || else_branch.as_ref().is_some_and(|body| has_break(body))
+        }
+        Statement::Match { branches, otherwise, .. } => {
+            branches.iter().any(|branch| has_break(&branch.body)) || otherwise.as_ref().is_some_and(|body| has_break(body))
         }
         _ => false,
     })
@@ -387,6 +454,7 @@ impl TypeChecker {
             builtins: functions.keys().cloned().collect(),
             functions,
             structs: HashMap::new(),
+            enums: HashMap::new(),
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return_type: Type::Rikta,
@@ -403,8 +471,13 @@ impl TypeChecker {
             functions: self.functions,
             builtins: self.builtins,
             structs: self.structs,
+            enums: self.enums,
             methods: self.methods,
         })
+    }
+
+    fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
+        annotated_type(ann, &self.enums)
     }
 
     /// Whether a value of type `actual` may be used where `expected` is needed.
@@ -413,11 +486,11 @@ impl TypeChecker {
             return true;
         }
         match (expected, actual) {
-            (Type::Unknown, other) => !holds_references(other, &self.structs),
+            (Type::Unknown, other) => !holds_references(other, &self.structs, &self.enums),
             // Whether this value may be changed is not known.
             (Type::MutReference(_), Type::Unknown) => false,
             (_, Type::Unknown) => true,
-            (Type::SoochiAny, Type::Soochi(element)) => !holds_references(element, &self.structs),
+            (Type::SoochiAny, Type::Soochi(element)) => !holds_references(element, &self.structs, &self.enums),
             (Type::Soochi(_), Type::SoochiAny) => true,
             // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
             (Type::Reference(a), Type::Reference(b)) | (Type::MutReference(a), Type::MutReference(b)) => {
@@ -438,13 +511,29 @@ impl TypeChecker {
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
-        // Pass 1: collect structs
+        // Pass 1: collect enums, by name first because types may use any of them, then structs
+        for item in &program.items {
+            if let TopLevelItem::Enum(declared) = item {
+                let info = EnumInfo { is_plain: declared.is_plain(), choices: Vec::new() };
+                self.enums.insert(declared.name.clone(), info);
+            }
+        }
+        for item in &program.items {
+            if let TopLevelItem::Enum(declared) = item {
+                let choices = declared.choices.iter().map(|choice| {
+                    let fields = choice.fields.iter().map(|field| (field.name.clone(), self.annotated_type(&field.type_ann)));
+                    (choice.name.clone(), fields.collect())
+                });
+                let choices = choices.collect();
+                self.enums.get_mut(&declared.name).expect("inserted above").choices = choices;
+            }
+        }
         for item in &program.items {
             if let TopLevelItem::Struct(s) = item {
                 let mut fields = HashMap::new();
                 let mut field_order = Vec::new();
                 for f in &s.fields {
-                    let f_ty = Type::from_annotation(&f.type_ann);
+                    let f_ty = self.annotated_type(&f.type_ann);
                     fields.insert(f.name.clone(), f_ty);
                     field_order.push(f.name.clone());
                 }
@@ -467,12 +556,12 @@ impl TypeChecker {
                     let params = func
                         .params
                         .iter()
-                        .map(|p| Type::from_annotation(&p.type_ann))
+                        .map(|p| self.annotated_type(&p.type_ann))
                         .collect();
                     let return_type = func
                         .return_type
                         .as_ref()
-                        .map(Type::from_annotation)
+                        .map(|ann| self.annotated_type(ann))
                         .unwrap_or(Type::Rikta);
 
                     self.functions.insert(
@@ -485,28 +574,29 @@ impl TypeChecker {
                     );
                 }
                 TopLevelItem::Impl(imp) => {
+                    let self_ty = self.annotated_type(&TypeAnnotation::Simple(imp.target.clone()));
                     for method in &imp.methods {
                         let mut params = Vec::new();
                         for p in &method.params {
                             let p_ty = if p.name == "स्व" {
                                 match &p.type_ann {
                                     sankode_core::TypeAnnotation::Reference(_) => {
-                                        Type::Reference(Box::new(Type::Struct(imp.target.clone())))
+                                        Type::Reference(Box::new(self_ty.clone()))
                                     }
                                     sankode_core::TypeAnnotation::MutReference(_) => {
-                                        Type::MutReference(Box::new(Type::Struct(imp.target.clone())))
+                                        Type::MutReference(Box::new(self_ty.clone()))
                                     }
-                                    _ => Type::Struct(imp.target.clone()),
+                                    _ => self_ty.clone(),
                                 }
                             } else {
-                                Type::from_annotation(&p.type_ann)
+                                self.annotated_type(&p.type_ann)
                             };
                             params.push(p_ty);
                         }
                         let return_type = method
                             .return_type
                             .as_ref()
-                            .map(Type::from_annotation)
+                            .map(|ann| self.annotated_type(ann))
                             .unwrap_or(Type::Rikta);
 
                         self.methods.insert(
@@ -534,7 +624,7 @@ impl TypeChecker {
                         self.check_method(&imp.target, method)?;
                     }
                 }
-                TopLevelItem::Struct(_) | TopLevelItem::Constant(_) => {}
+                TopLevelItem::Struct(_) | TopLevelItem::Enum(_) | TopLevelItem::Constant(_) => {}
                 TopLevelItem::Statement(stmt) => self.check_statement(stmt)?,
                 TopLevelItem::Comment(_) => {}
             }
@@ -572,7 +662,7 @@ impl TypeChecker {
             _ => unreachable!("constants are plain values and texts"),
         };
         let Some(ann) = &constant.type_ann else { return Ok(found) };
-        let expected = Type::from_annotation(ann);
+        let expected = self.annotated_type(ann);
         let span = constant.value.span;
         match value {
             Value::Integer(value) if expected.integer_range().is_some() => {
@@ -641,12 +731,12 @@ impl TypeChecker {
         let ret_ty = func
             .return_type
             .as_ref()
-            .map(Type::from_annotation)
+            .map(|ann| self.annotated_type(ann))
             .unwrap_or(Type::Rikta);
         self.current_return_type = ret_ty.clone();
 
         for param in &func.params {
-            let p_ty = Type::from_annotation(&param.type_ann);
+            let p_ty = self.annotated_type(&param.type_ann);
             let is_mut = matches!(p_ty, Type::MutReference(_));
             self.define_var(param.name.clone(), p_ty, is_mut, param.span);
         }
@@ -742,7 +832,7 @@ impl TypeChecker {
                 span,
             } => {
                 let final_ty = if let Some(ann) = type_ann {
-                    let expected_ty = Type::from_annotation(ann);
+                    let expected_ty = self.annotated_type(ann);
                     self.expect_type(init, &expected_ty)?;
                     expected_ty
                 } else {
@@ -915,6 +1005,9 @@ impl TypeChecker {
 
                 Ok(())
             }
+            Statement::Match { value, branches, otherwise, span } => {
+                self.check_match(value, branches, otherwise.as_deref(), *span)
+            }
             Statement::Break { .. } | Statement::Continue { .. } => Ok(()),
             Statement::Return { value, span } => {
                 let val_ty = if let Some(expr) = value {
@@ -971,6 +1064,63 @@ impl TypeChecker {
                 Ok(())
             }
         }
+    }
+
+    fn check_match(
+        &mut self,
+        value: &Expr,
+        branches: &[Branch],
+        otherwise: Option<&[Statement]>,
+        span: Span,
+    ) -> Result<(), TypeError> {
+        let Type::Enum { name: enum_name, .. } = referent(self.check_expr(value)?) else {
+            return Err(TypeError::Mismatch {
+                expected: "विकल्प-मानम् (Choice of an enum)".to_string(),
+                found: self.check_expr(value)?.to_string(),
+                span: value.span,
+            });
+        };
+        for branch in branches {
+            let fields = self.fields_of_choice(&enum_name, &branch.choice, branch.span)?;
+            if !branch.names.is_empty() && branch.names.len() != fields.len() {
+                return Err(TypeError::ArgCountMismatch {
+                    expected: fields.len(),
+                    found: branch.names.len(),
+                    span: branch.span,
+                });
+            }
+            self.enter_scope();
+            for (name, (_, ty)) in branch.names.iter().zip(&fields) {
+                self.define_var(name.clone(), ty.lent(), false, branch.span);
+            }
+            for stmt in &branch.body {
+                self.check_statement(stmt)?;
+            }
+            self.exit_scope();
+        }
+
+        if let Some(otherwise) = otherwise {
+            self.enter_scope();
+            for stmt in otherwise {
+                self.check_statement(stmt)?;
+            }
+            self.exit_scope();
+            return Ok(());
+        }
+        let choices = self.enums[&enum_name].choices.iter().map(|(name, _)| name.as_str());
+        let missing: Vec<&str> = choices.filter(|name| branches.iter().all(|branch| branch.choice != *name)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(TypeError::MissingBranch { missing: missing.join(", "), enum_name, span })
+    }
+
+    fn fields_of_choice(&self, enum_name: &str, choice: &str, span: Span) -> Result<Vec<(String, Type)>, TypeError> {
+        choice_fields(&self.enums, enum_name, choice).map(<[_]>::to_vec).ok_or_else(|| TypeError::UndefinedChoice {
+            enum_name: enum_name.to_string(),
+            choice: choice.to_string(),
+            span,
+        })
     }
 
     pub fn check_expr(&mut self, expr: &Expr) -> Result<Type, TypeError> {
@@ -1114,7 +1264,8 @@ impl TypeChecker {
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
                         let (l, r) = (referent(l_ty.clone()), referent(r_ty.clone()));
-                        if self.accepts(&l, &r) || self.accepts(&r, &l) {
+                        let has_values = |ty: &Type| matches!(ty, Type::Enum { is_plain: false, .. });
+                        if !has_values(&l) && !has_values(&r) && (self.accepts(&l, &r) || self.accepts(&r, &l)) {
                             Ok(Type::Dvaidha)
                         } else {
                             Err(TypeError::Mismatch {
@@ -1245,26 +1396,11 @@ impl TypeChecker {
                 args,
             } => {
                 let target_ty = self.check_expr(target)?;
-                let struct_name = match &target_ty {
-                    Type::Struct(name) => name.clone(),
-                    Type::Reference(inner) | Type::MutReference(inner) => match &**inner {
-                        Type::Struct(name) => name.clone(),
-                        _ => {
-                            return Err(TypeError::Mismatch {
-                                expected: "संरचना (Struct)".to_string(),
-                                found: target_ty.to_string(),
-                                span: expr.span,
-                            });
-                        }
-                    },
-                    _ => {
-                        return Err(TypeError::Mismatch {
-                            expected: "संरचना (Struct)".to_string(),
-                            found: target_ty.to_string(),
-                            span: expr.span,
-                        });
-                    }
-                };
+                let struct_name = target_ty.declared_name().map(str::to_string).ok_or_else(|| TypeError::Mismatch {
+                    expected: "संरचना (Struct)".to_string(),
+                    found: target_ty.to_string(),
+                    span: expr.span,
+                })?;
 
                 let sig = self
                     .methods
@@ -1312,6 +1448,28 @@ impl TypeChecker {
                 }
 
                 Ok(sig.return_type)
+            }
+            ExprKind::Choice { enum_name, choice, fields } => {
+                let declared = self.fields_of_choice(enum_name, choice, expr.span)?;
+                let full_name = format!("{}.{}", enum_name, choice);
+                for (name, value) in fields {
+                    let Some((_, ty)) = declared.iter().find(|(field, _)| field == name) else {
+                        return Err(TypeError::UndefinedField {
+                            struct_name: full_name,
+                            field: name.clone(),
+                            span: value.span,
+                        });
+                    };
+                    self.expect_type(value, ty)?;
+                }
+                if let Some((missing, _)) = declared.iter().find(|(field, _)| fields.iter().all(|(name, _)| name != field)) {
+                    return Err(TypeError::MissingStructField {
+                        struct_name: full_name,
+                        field: missing.clone(),
+                        span: expr.span,
+                    });
+                }
+                Ok(self.annotated_type(&TypeAnnotation::Simple(enum_name.clone())))
             }
             ExprKind::StructInit { name, fields } => {
                 let s_info = self

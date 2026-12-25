@@ -18,6 +18,8 @@ pub enum Type {
     Sutra, // Owned heap string: Move semantics (non-Copy)!
     Rikta,
     Struct(String),
+    /// If no choice has values (`is_plain`), it is copied and compared like a number.
+    Enum { name: String, is_plain: bool },
     Reference(Box<Type>),
     MutReference(Box<Type>),
     Soochi(Box<Type>),
@@ -42,10 +44,12 @@ impl Type {
             | Type::Dvaidha
             | Type::Varna
             | Type::Rikta
+            | Type::Enum { is_plain: true, .. }
             | Type::Reference(_) => true,
-            // Sutra, Struct, MutReference, and Soochi are non-Copy (affine move semantics)
+            // Sutra, Struct, other enums, MutReference, and Soochi are non-Copy (affine move semantics)
             Type::Sutra
             | Type::Struct(_)
+            | Type::Enum { is_plain: false, .. }
             | Type::MutReference(_)
             | Type::Soochi(_)
             | Type::SoochiAny
@@ -82,14 +86,32 @@ impl Type {
     }
 
     /// The type of the variable of a प्रत्येक that goes through this type, or
-    /// `None` if it cannot. Numbers, references and strings are copied out of
-    /// the list. It stays the owner of anything else, and lends it.
+    /// `None` if it cannot.
     pub fn repeated_item(&self) -> Option<Type> {
         match self {
             Type::Reference(inner) | Type::MutReference(inner) => inner.repeated_item(),
-            Type::Soochi(item) if item.is_copy() || **item == Type::Sutra => Some((**item).clone()),
-            Type::Soochi(item) => Some(Type::borrowed((**item).clone(), false)),
+            Type::Soochi(item) => Some(item.lent()),
             Type::SoochiAny | Type::Unknown => Some(Type::Unknown),
+            _ => None,
+        }
+    }
+
+    /// The type of the variable that a प्रत्येक or a परीक्ष्य gives to a part of this
+    /// type. Numbers, references and strings are copied. The list or the choice
+    /// stays the owner of anything else, and lends it.
+    pub fn lent(&self) -> Type {
+        if self.is_copy() || *self == Type::Sutra {
+            self.clone()
+        } else {
+            Type::borrowed(self.clone(), false)
+        }
+    }
+
+    /// The name of a structure or enum, also behind a reference.
+    pub fn declared_name(&self) -> Option<&str> {
+        match self {
+            Type::Struct(name) | Type::Enum { name, .. } => Some(name),
+            Type::Reference(inner) | Type::MutReference(inner) => inner.declared_name(),
             _ => None,
         }
     }
@@ -148,7 +170,7 @@ impl fmt::Display for Type {
             Type::Varna => write!(f, "वर्ण"),
             Type::Sutra => write!(f, "सूत्र"),
             Type::Rikta => write!(f, "रिक्त"),
-            Type::Struct(name) => write!(f, "{}", name),
+            Type::Struct(name) | Type::Enum { name, .. } => write!(f, "{}", name),
             Type::Reference(inner) => write!(f, "ऋण {}", inner),
             Type::MutReference(inner) => write!(f, "चलऋण {}", inner),
             Type::Soochi(inner) => write!(f, "सूची[{}]", inner),

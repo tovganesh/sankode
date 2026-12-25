@@ -9,6 +9,7 @@ pub struct Program {
 pub enum TopLevelItem {
     Function(FunctionDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Impl(ImplBlock),
     Constant(ConstantDecl),
     Statement(Statement),
@@ -35,6 +36,41 @@ pub struct StructDecl {
 pub struct FieldDecl {
     pub name: String,
     pub type_ann: TypeAnnotation,
+    pub span: Span,
+}
+
+/// विकल्प name choices इति
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub choices: Vec<ChoiceDecl>,
+    pub span: Span,
+}
+
+impl EnumDecl {
+    /// Whether no choice has values. Such an enum is copied and compared like a number.
+    pub fn is_plain(&self) -> bool {
+        self.choices.iter().all(|choice| choice.fields.is_empty())
+    }
+
+    /// Whether each branch names a choice of this enum, and all its values or none.
+    pub fn fits(&self, branches: &[Branch]) -> bool {
+        branches.iter().all(|branch| {
+            self.choice(&branch.choice)
+                .is_some_and(|choice| branch.names.is_empty() || branch.names.len() == choice.fields.len())
+        })
+    }
+
+    pub fn choice(&self, name: &str) -> Option<&ChoiceDecl> {
+        self.choices.iter().find(|choice| choice.name == name)
+    }
+}
+
+/// name। or name(field: Type, ...)।
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
 
@@ -121,6 +157,13 @@ pub enum Statement {
         body: Vec<Statement>,
         span: Span,
     },
+    /// परीक्ष्य value branches [अन्यथा body] इति
+    Match {
+        value: Expr,
+        branches: Vec<Branch>,
+        otherwise: Option<Vec<Statement>>,
+        span: Span,
+    },
     /// प्रति expr।
     Return {
         value: Option<Expr>,
@@ -136,6 +179,16 @@ pub enum Statement {
     },
     /// expr। (e.g. मुद्रय("नमस्ते")।)
     Expr(Expr),
+}
+
+/// यदा choice [(names)] body
+#[derive(Debug, Clone, PartialEq)]
+pub struct Branch {
+    pub choice: String,
+    /// Names for the values of the choice, in the order they are declared.
+    pub names: Vec<String>,
+    pub body: Vec<Statement>,
+    pub span: Span,
 }
 
 /// What a प्रत्येक goes through.
@@ -184,6 +237,12 @@ pub enum ExprKind {
     },
     StructInit {
         name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    /// enum.choice or enum.choice(field: value, ...)
+    Choice {
+        enum_name: String,
+        choice: String,
         fields: Vec<(String, Expr)>,
     },
     Borrow {
