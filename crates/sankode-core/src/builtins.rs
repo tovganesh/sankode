@@ -54,6 +54,10 @@ pub fn integer_range(name: &str) -> Option<(i64, i64)> {
     })
 }
 
+/// The built-in types that can have methods. Smaller numbers use those of
+/// पूर्ण६४ and अंश६४, because values do not record their size.
+pub const BUILTIN_TYPES_WITH_METHODS: [&str; 4] = ["पूर्ण६४", "अंश६४", "सूत्र", "द्वैध"];
+
 pub const BUILTIN_TYPES: [&str; 17] = [
     "पूर्ण८",
     "पूर्ण१६",

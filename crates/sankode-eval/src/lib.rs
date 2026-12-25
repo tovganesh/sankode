@@ -1028,7 +1028,11 @@ impl Interpreter {
                 let struct_name = match &target_val {
                     Value::Struct { name, .. } => name.clone(),
                     Value::Choice(choice) => choice.enum_name.clone(),
-                    _ => {
+                    Value::Integer(_) => "पूर्ण६४".to_string(),
+                    Value::Float(_) => "अंश६४".to_string(),
+                    Value::String(_) => "सूत्र".to_string(),
+                    Value::Bool(_) => "द्वैध".to_string(),
+                    Value::List(_) | Value::Unit => {
                         return Err(RuntimeError::TypeMismatch(
                             "विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)".to_string(),
                         ));

@@ -126,11 +126,16 @@ impl Type {
         }
     }
 
-    /// The name of a structure, enum or trait, also behind a reference.
-    pub fn declared_name(&self) -> Option<&str> {
+    /// The name under which the methods of this type are given, also behind a
+    /// reference. A small number has those of पूर्ण६४ or अंश६४.
+    pub fn name_for_methods(&self) -> Option<&str> {
         match self {
             Type::Struct(name) | Type::Enum { name, .. } | Type::Trait(name) => Some(name),
-            Type::Reference(inner) | Type::MutReference(inner) => inner.declared_name(),
+            Type::Reference(inner) | Type::MutReference(inner) => inner.name_for_methods(),
+            ty if ty.is_integer() => Some("पूर्ण६४"),
+            Type::Ansha32 | Type::Ansha64 => Some("अंश६४"),
+            Type::Sutra => Some("सूत्र"),
+            Type::Dvaidha => Some("द्वैध"),
             _ => None,
         }
     }

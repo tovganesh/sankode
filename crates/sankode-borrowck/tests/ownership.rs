@@ -743,3 +743,17 @@ fn a_reference_stored_through_a_renamed_parameter_is_seen() {
     let source = "क्रिया दुष्टा(ग: चलऋण सूची[ऋण सूची[पूर्ण६४]]) -> रिक्त\nमान स = [१]।\nमान प = ग।\nसूची_संयोजय(प, ऋण स)।\nइति\n";
     assert_eq!(check(source), rejected("DoesNotLiveLongEnough", "स"));
 }
+
+#[test]
+fn methods_of_built_in_types_follow_the_rules() {
+    let with = |body: &str| {
+        check(&format!(
+            "गुण ग\nक्रिया अ(ऋण स्व) -> सूत्र।\nइति\nविधान सूत्र: ग\nक्रिया अ(ऋण स्व) -> सूत्र\nप्रति स्व।\nइति\nइति\nविधान पूर्ण६४: ग\nक्रिया अ(ऋण स्व) -> सूत्र\nप्रति \"\" + स्व।\nइति\nइति\n\
+             क्रिया गृहाण(व: ग)\nइति\nक्रिया मुख्य()\nमान सू = \"अ\"।\nमान पू = ५।\n{}\nइति\n",
+            body
+        ))
+    };
+    assert_eq!(with("मुद्रय(सू.अ(), सू.अ())।\nगृहाण(पू)।\nगृहाण(पू)।\nगृहाण(सू)।"), Ok(()));
+    assert_eq!(with("गृहाण(सू)।\nमुद्रय(सू.अ())।"), rejected("UseAfterMove", "सू"));
+    assert_eq!(with("मान व: ग = पू।\nगृहाण(व)।\nगृहाण(व)।"), rejected("UseAfterMove", "व"));
+}

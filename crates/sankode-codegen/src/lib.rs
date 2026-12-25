@@ -205,6 +205,10 @@ fn c_string(s: &str) -> String {
     out
 }
 
+/// The built-in types that can have methods, after the C name of their values.
+const PLAIN_TYPES: [(&str, &str); 4] =
+    [("SNK_INT", "पूर्ण६४"), ("SNK_FLOAT", "अंश६४"), ("SNK_STR", "सूत्र"), ("SNK_BOOL", "द्वैध")];
+
 /// The value of a constant, as if it were written in the program.
 fn literal(value: Value) -> Expr {
     let kind = match value {
@@ -560,7 +564,8 @@ impl CodeGenerator {
             let mm = mangle_ident(mname);
             let decls: String = (0..*param_count).map(|i| format!(", SnkValue a{}", i)).collect();
             out.push_str(&format!("static inline SnkValue snk_call{}_{}(SnkValue target{}) {{\n", param_count, mm, decls));
-            out.push_str("    switch (target.type_tag) {\n");
+            let mut plain_cases = String::new();
+            let mut tagged_cases = String::new();
             for st_name in st_list {
                 let sm = mangle_ident(st_name);
                 let body = self.kinds.method(st_name, mname).expect("every method is known");
@@ -571,20 +576,36 @@ impl CodeGenerator {
                     .enumerate()
                     .map(|(i, kind)| format!(", {}", unboxed(&format!("a{}", i), kind)))
                     .collect();
-                let tags = self.choice_tags(st_name);
-                let (cases, receiver) = if tags.is_empty() {
-                    (format!("case TAG_{}: ", sm), format!("({}*)target.as.ptr", sm))
-                } else {
-                    (tags.map(|tag| format!("case {}: ", tag)).collect(), "target".to_string())
+                let plain = PLAIN_TYPES.iter().find(|(_, name)| name == st_name);
+                let (cases, receiver) = match plain {
+                    Some((c_type, _)) => (format!("case {}: ", c_type), "target".to_string()),
+                    None if self.struct_defs.contains_key(st_name) => {
+                        (format!("case TAG_{}: ", sm), format!("({}*)target.as.ptr", sm))
+                    }
+                    None => (self.choice_tags(st_name).map(|tag| format!("case {}: ", tag)).collect(), "target".to_string()),
                 };
                 let call = Operand { code: format!("{}_{}({}{})", sm, mm, receiver, args), kind: self.kinds.result(body) };
-                out.push_str(&format!("        {}return {};\n", cases, call.boxed()));
+                let all_cases = if plain.is_some() { &mut plain_cases } else { &mut tagged_cases };
+                all_cases.push_str(&format!("        {}return {};\n", cases, call.boxed()));
             }
-            out.push_str("    }\n");
+            // Plain values have no tag.
+            for (selector, cases) in [("type", plain_cases), ("type_tag", tagged_cases)] {
+                if !cases.is_empty() {
+                    out.push_str(&format!("    switch (target.{}) {{\n{}        default: break;\n    }}\n", selector, cases));
+                }
+            }
             out.push_str(&format!(
                 "    if (target.type == SNK_PTR || target.type == SNK_CHOICE) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", snk_type_names[target.type_tag], {});\n",
                 c_string(mname)
             ));
+            for (c_type, name) in PLAIN_TYPES {
+                out.push_str(&format!(
+                    "    if (target.type == {}) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", {}, {});\n",
+                    c_type,
+                    c_string(name),
+                    c_string(mname)
+                ));
+            }
             out.push_str("    snk_type_error(\"विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)\");\n");
             out.push_str("}\n\n");
         }
@@ -688,7 +709,7 @@ int main(int argc, char** argv) {{
     }
 
     fn self_parameter(&self, parent: &str) -> String {
-        if self.choice_tags(parent).is_empty() {
+        if self.struct_defs.contains_key(parent) {
             format!("{}* _self", mangle_ident(parent))
         } else {
             "SnkValue _self".to_string()
@@ -1102,7 +1123,7 @@ int main(int argc, char** argv) {{
                     return self.gen_expr(&value, pre);
                 }
                 let code = match &self.current_struct {
-                    Some(st) if id == "स्व" && !self.choice_tags(st).is_empty() => "_self".to_string(),
+                    Some(st) if id == "स्व" && !self.struct_defs.contains_key(st) => "_self".to_string(),
                     Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
                     _ => self.variable_name(id),
                 };

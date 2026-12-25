@@ -704,7 +704,7 @@ impl<'a> Checker<'a> {
 
     fn check_match(&mut self, value: &Expr, branches: &'a [Branch], otherwise: Option<&'a [Statement]>) -> Check {
         let program = self.program;
-        let enum_name = program.type_of(value).declared_name().unwrap_or_default();
+        let enum_name = program.type_of(value).name_for_methods().unwrap_or_default();
         let fields = |branch: &Branch| program.choice_fields(enum_name, &branch.choice);
         let is_lent = |branch: &Branch| branch.names.iter().zip(fields(branch)).any(|(_, (_, ty))| ty.lent().is_reference());
         let loans = if branches.iter().any(is_lent) {
@@ -1023,7 +1023,7 @@ impl<'a> Checker<'a> {
                 None => self.call_builtin(callee, args, expr.span),
             },
             ExprKind::MethodCall { target, method, args } => {
-                let Some(structure) = program.type_of(target).declared_name() else {
+                let Some(structure) = program.type_of(target).name_for_methods() else {
                     return Ok(Loans::new());
                 };
                 match program.method(structure, method) {

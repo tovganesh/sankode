@@ -1,5 +1,5 @@
 use crate::types::Type;
-use sankode_core::{
+use sankode_core::{BUILTIN_TYPES, BUILTIN_TYPES_WITH_METHODS, 
     BinaryOp, Branch, ConstantDecl, Expr, ExprKind, FunctionDecl, ImplBlock, Program, Repeated, Span, Statement, TopLevelItem,
     TraitDecl, TypeAnnotation, UnaryOp,
 };
@@ -53,6 +53,10 @@ pub enum TypeError {
     MethodTwice { target: String, method: String, span: Span },
     #[error("'{target}' ऋणं धारयति, अतः गुणः न शक्यते (A type that contains references cannot have a trait) at {span}")]
     TraitWithReferences { target: String, span: Span },
+    #[error("विधानदोषः: '{name}' प्रकाराय विधयः न दीयन्ते; ते संरचना-विकल्पेभ्यः पूर्ण६४-अंश६४-सूत्र-द्वैधेभ्यः च दीयन्ते (Methods can be given to structures, enums, पूर्ण६४, अंश६४, सूत्र and द्वैध, but not to '{name}') at {span}")]
+    NoMethodsForType { name: String, span: Span },
+    #[error("विधानदोषः: '{name}' प्रकारस्य मानं स्वस्थाने न परिवर्तते, अतः 'चलऋण स्व' न शक्यते (A value of type '{name}' is never changed in place, so its methods cannot take चलऋण स्व) at {span}")]
+    ChangesBuiltin { name: String, span: Span },
     #[error("प्रकारभेदः (Type mismatch): अङ्गप्रकारः लेखनीयः, यथा 'सूची[{element}]' (A list holds such values only if it names their type) at {span}")]
     UnnamedElements { element: String, span: Span },
     #[error("{0}")]
@@ -240,8 +244,8 @@ fn mismatch(expected: &Type, found: &Type, span: Span) -> TypeError {
 /// A method of `owner` as its callers see it. स्व and ऋण स्व are the same to them.
 fn promise(signature: &FuncSignature, name: &str, owner: &str) -> String {
     let params = signature.params.iter().enumerate().map(|(i, ty)| match ty {
-        Type::MutReference(_) if i == 0 && ty.declared_name() == Some(owner) => "चलऋण स्व".to_string(),
-        _ if i == 0 && ty.declared_name() == Some(owner) => "स्व".to_string(),
+        Type::MutReference(_) if i == 0 && ty.name_for_methods() == Some(owner) => "चलऋण स्व".to_string(),
+        _ if i == 0 && ty.name_for_methods() == Some(owner) => "स्व".to_string(),
         other => other.to_string(),
     });
     format!("{}({}) -> {}", name, params.collect::<Vec<_>>().join(", "), signature.return_type)
@@ -611,11 +615,11 @@ impl TypeChecker {
         }
     }
 
-    /// Whether `wanted` is a trait that the structure or enum `ty` has.
+    /// Whether `wanted` is a trait that `ty` has.
     fn has_trait(&self, ty: &Type, wanted: &Type) -> bool {
-        match (ty, wanted) {
-            (Type::Struct(name) | Type::Enum { name, .. }, Type::Trait(wanted)) => {
-                self.has_trait.contains(&(name.clone(), wanted.clone()))
+        match (ty.name_for_methods(), wanted) {
+            (Some(name), Type::Trait(wanted)) if !ty.is_reference() => {
+                self.has_trait.contains(&(name.to_string(), wanted.clone()))
             }
             _ => false,
         }
@@ -704,11 +708,26 @@ impl TypeChecker {
                     }
                 }
                 TopLevelItem::Impl(imp) => {
-                    if !self.structs.contains_key(&imp.target) && !self.enums.contains_key(&imp.target) {
-                        return Err(TypeError::UndefinedStruct { name: imp.target.clone(), span: imp.span });
+                    let name = &imp.target;
+                    let is_builtin = BUILTIN_TYPES_WITH_METHODS.contains(&name.as_str());
+                    if !is_builtin && !self.structs.contains_key(name) && !self.enums.contains_key(name) {
+                        let (name, span) = (name.clone(), imp.span);
+                        return Err(if BUILTIN_TYPES.contains(&name.as_str()) {
+                            TypeError::NoMethodsForType { name, span }
+                        } else {
+                            TypeError::UndefinedStruct { name, span }
+                        });
                     }
                     for method in imp.all_methods() {
                         let signature = self.method_signature(&imp.target, method)?;
+                        let changes_it = method.params.iter().any(|param| {
+                            param.name == "स्व" && matches!(param.type_ann, TypeAnnotation::MutReference(_))
+                        });
+                        if is_builtin && changes_it {
+                            let is_own = imp.methods.iter().any(|own| own.name == method.name);
+                            let span = if is_own { method.span } else { imp.span };
+                            return Err(TypeError::ChangesBuiltin { name: name.clone(), span });
+                        }
                         if self.methods.insert((imp.target.clone(), method.name.clone()), signature).is_some() {
                             let span = if imp.methods.iter().any(|own| own.name == method.name) { method.span } else { imp.span };
                             return Err(TypeError::MethodTwice { target: imp.target.clone(), method: method.name.clone(), span });
@@ -1007,7 +1026,7 @@ impl TypeChecker {
     }
 
     fn expect_boolean(&mut self, expr: &Expr) -> Result<(), TypeError> {
-        match self.check_expr(expr)? {
+        match referent(self.check_expr(expr)?) {
             Type::Dvaidha | Type::Unknown => Ok(()),
             found => Err(TypeError::Mismatch {
                 expected: "द्वैध (Boolean)".to_string(),
@@ -1361,6 +1380,10 @@ impl TypeChecker {
                 Ok(info.ty.clone())
             }
             ExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Not {
+                    self.expect_boolean(inner)?;
+                    return Ok(Type::Dvaidha);
+                }
                 let inner_ty = self.check_expr(inner)?;
                 match op {
                     UnaryOp::Neg => {
@@ -1375,17 +1398,7 @@ impl TypeChecker {
                             })
                         }
                     }
-                    UnaryOp::Not => {
-                        if inner_ty == Type::Dvaidha || inner_ty == Type::Unknown {
-                            Ok(Type::Dvaidha)
-                        } else {
-                            Err(TypeError::Mismatch {
-                                expected: "द्वैध (Boolean)".to_string(),
-                                found: inner_ty.to_string(),
-                                span: expr.span,
-                            })
-                        }
-                    }
+                    UnaryOp::Not => unreachable!("handled above"),
                 }
             }
             ExprKind::Borrow { is_mut, expr: inner } => {
@@ -1569,7 +1582,7 @@ impl TypeChecker {
                 args,
             } => {
                 let target_ty = self.check_expr(target)?;
-                let struct_name = target_ty.declared_name().map(str::to_string).ok_or_else(|| TypeError::Mismatch {
+                let struct_name = target_ty.name_for_methods().map(str::to_string).ok_or_else(|| TypeError::Mismatch {
                     expected: "संरचना (Struct)".to_string(),
                     found: target_ty.to_string(),
                     span: expr.span,

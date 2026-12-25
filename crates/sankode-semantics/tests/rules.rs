@@ -634,7 +634,7 @@ fn only_declared_types_without_references_have_traits() {
     for target in ["ऋणी", "बाह्या"] {
         assert!(matches!(with(target), Err(TypeError::TraitWithReferences { .. })), "{}", target);
     }
-    for target in ["नास्ति", "ग", "पूर्ण६४"] {
+    for target in ["नास्ति", "ग"] {
         assert!(matches!(with(target), Err(TypeError::UndefinedStruct { .. })), "{}", target);
     }
 }
@@ -678,16 +678,47 @@ fn types_may_be_declared_after_their_use() {
 
 #[test]
 fn methods_need_a_type_that_exists() {
-    for target in ["नास्ति", "पूर्ण६४"] {
-        let source = format!("विधान {}\nक्रिया अ(स्व)\nइति\nइति\n", target);
-        assert!(matches!(check(&source), Err(TypeError::UndefinedStruct { .. })), "{}", target);
+    let with = |target: &str, receiver: &str| check(&format!("विधान {}\nक्रिया अ({})\nइति\nइति\n", target, receiver));
+    assert!(matches!(with("नास्ति", "स्व"), Err(TypeError::UndefinedStruct { .. })));
+    for target in ["पूर्ण६४", "अंश६४", "सूत्र", "द्वैध"] {
+        assert_eq!(with(target, "स्व"), Ok(()), "{}", target);
+        assert_eq!(with(target, "ऋण स्व"), Ok(()), "{}", target);
+        assert!(matches!(with(target, "चलऋण स्व"), Err(TypeError::ChangesBuiltin { .. })), "{}", target);
     }
+    // At run time these are not told apart from the types above, or from each other.
+    for target in ["पूर्ण८", "अपू६४", "अंश३२", "सूची", "रिक्त"] {
+        assert!(matches!(with(target, "स्व"), Err(TypeError::NoMethodsForType { .. })), "{}", target);
+    }
+}
+
+#[test]
+fn numbers_strings_and_booleans_have_methods_and_traits() {
+    let with = |body: &str| {
+        check(&format!(
+            "गुण वाच्यम्\nक्रिया वद(ऋण स्व) -> सूत्र।\nक्रिया द्विः(ऋण स्व) -> सूत्र\nप्रति स्व.वद() + स्व.वद()।\nइति\nइति\n\
+             विधान पूर्ण६४: वाच्यम्\nक्रिया वद(ऋण स्व) -> सूत्र\nप्रति \"\" + स्व।\nइति\nइति\nविधान सूत्र: वाच्यम्\nक्रिया वद(ऋण स्व) -> सूत्र\nप्रति स्व।\nइति\nइति\n\
+             विधान पूर्ण६४\nक्रिया वर्गः(स्व) -> पूर्ण६४\nप्रति स्व * स्व।\nइति\nइति\nक्रिया कथय(व: ऋण वाच्यम्)\nमुद्रय(व.द्विः())।\nइति\n\
+             क्रिया मुख्य()\nमान क = ५।\nमान छ: पूर्ण८ = ५।\n{}\nइति\n",
+            body
+        ))
+    };
+    for good in ["मान ख: पूर्ण६४ = क.वर्गः().वर्गः()।", "मान ख: पूर्ण६४ = छ.वर्गः()।", "मान ख: सूत्र = \"अ\".वद() + (२).द्विः()।", "कथय(क)।\nकथय(ऋण छ)।\nकथय(\"अ\")।", "मान स: सूची[वाच्यम्] = [१, \"अ\", क]।\nकथय(स[०])।", "मान व: वाच्यम् = ५।"] {
+        assert_eq!(with(good), Ok(()), "{}", good);
+    }
+    for wrong in ["कथय(१.५)।", "कथय(सत्यम्)।", "मान व: वाच्यम् = [१]।"] {
+        assert_mismatch(with(wrong));
+    }
+    for wrong in ["मुद्रय(क.नास्ति())।", "मुद्रय((१.५).वद())।"] {
+        assert!(matches!(with(wrong), Err(TypeError::UndefinedMethod { .. })), "{}", wrong);
+    }
+    assert_mismatch(with("मुद्रय([१].वद())।"));
 }
 
 // --- Conditions ------------------------------------------------------------------
 
 #[test]
 fn only_booleans_are_conditions() {
+    assert_eq!(check("क्रिया फ(क: ऋण द्वैध)\nयदि क तथा नहि क\nप्रति।\nइति\nइति\n"), Ok(()));
     for word in ["यदि", "यावत्"] {
         for wrong in ["१", "क", "\"अ\"", "[१]"] {
             assert_mismatch(check_main(&format!("मान क = ५।\n{} {}\nप्रति।\nइति", word, wrong)));
