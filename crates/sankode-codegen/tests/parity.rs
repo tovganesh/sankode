@@ -6,6 +6,7 @@
 //! These tests need a C compiler. Without one they print a notice and pass.
 
 use sankode_codegen::{compile_to_binary, generate_c_source, mangle_ident, CodegenError};
+use sankode_core::Program;
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
 use sankode_parser::Parser;
@@ -33,19 +34,22 @@ fn temp_path(suffix: &str) -> PathBuf {
 /// when this machine has no C compiler.
 fn run_both(source: &str) -> Option<(Outcome, Outcome)> {
     let tokens = Lexer::new(source).tokenize().expect("lexer");
-    let program = Parser::new(tokens).parse_program().expect("parser");
-    TypeChecker::new().check_program(&program).expect("type checker");
+    run_both_ways(&Parser::new(tokens).parse_program().expect("parser"))
+}
+
+fn run_both_ways(program: &Program) -> Option<(Outcome, Outcome)> {
+    TypeChecker::new().check_program(program).expect("type checker");
 
     let mut interpreter = Interpreter::new();
     interpreter.stdout_capture = Some(Vec::new());
-    interpreter.load_program(&program);
+    interpreter.load_program(program);
     let error = interpreter.run_main().err().map(|e| e.to_string());
     let printed = interpreter.stdout_capture.unwrap();
     let lines = printed.iter().flat_map(|text| text.split('\n')).map(str::to_string).collect();
     let interpreted = Outcome { lines, error };
 
     let exe = temp_path(if cfg!(windows) { "_सङ्कलितम्.exe" } else { "_सङ्कलितम्" });
-    let c_code = format!("#define SNK_CHECK_MEMORY\n{}", generate_c_source(&program).expect("C code"));
+    let c_code = format!("#define SNK_CHECK_MEMORY\n{}", generate_c_source(program).expect("C code"));
     match compile_to_binary(&c_code, &exe, None) {
         Ok(()) => {}
         Err(CodegenError::NoCompiler) => {
@@ -1104,4 +1108,25 @@ fn a_parameter_changed_in_a_branch_of_a_match_leaves_the_callers_value_alone() {
         );
         assert_prints(&source, &["[१][९]"]);
     }
+}
+
+// --- आयात ---------------------------------------------------------------------
+
+#[test]
+fn modules_run_natively() {
+    let folder = temp_path("_modules");
+    std::fs::create_dir_all(&folder).unwrap();
+    let module = "स्थिर न = ३।\nसंरचना ट\nक: पूर्ण६४।\nस: सूची[पूर्ण६४]।\nइति\nविकल्प दिक्\nउत्तरा।\nसह(ट: ट)।\nइति\n\
+                  विधान ट\nक्रिया फ(स्व) -> पूर्ण६४\nप्रति ग(स्व.क) + सूची_दैर्घ्यम्(स्व.स)।\nइति\nइति\nक्रिया ग(क: पूर्ण६४) -> पूर्ण६४\nप्रति क * न।\nइति\n";
+    std::fs::write(folder.join("मण्डलम्.सङ्"), module).unwrap();
+    // The same names stand for other things here.
+    let source = "आयात मण्डलम्।\nस्थिर न = \"न\"।\nसंरचना ट\nख: सूत्र।\nइति\nक्रिया ग(क: सूत्र) -> सूत्र\nप्रति क + न।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमान ट१ = ट(ख: ग(\"अ\"))।\nमान ट२ = मण्डलम्.ट(क: २, स: [१, २])।\nमुद्रय(ट१, ट२, ट२.फ(), मण्डलम्.न)।\n\
+                  परीक्ष्य मण्डलम्.दिक्.सह(ट: ट२)\nयदा सह(ट)\nमुद्रय(ट.फ())।\nयदा उत्तरा\nइति\nइति\n";
+    let program = sankode_modules::Loader::new(&folder).read(source).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let Some((interpreted, native)) = run_both_ways(&program) else { return };
+    let lines = ["ट(ख: अन)मण्डलम्.ट(क: २, स: [१, २])८३", "८"].map(str::to_string).to_vec();
+    assert_eq!(interpreted, Outcome { lines, error: None });
+    assert_eq!(native, interpreted);
 }

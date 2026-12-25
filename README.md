@@ -55,6 +55,7 @@ It covers:
 - **Data Types & Variables**: `पूर्ण६४`, `अंश६४`, `सूत्र`, `द्वैध`, `रिक्त`, immutable `मान` vs mutable `विकार्य`, and `स्थिर` constants.
 - **Functions & Control Flow**: `क्रिया`, `प्रति`, `यदि` / `अन्यथायदि` / `अन्यथा`, `यावत्` and `प्रत्येक` loops with `भङ्ग` and `अनुवृत्त`, and the logical operators `तथा`, `अथवा`, and `नहि`.
 - **Structures, Enums & Methods**: `संरचना`, `विधान`, `स्व`, `चलऋण स्व`, and `विकल्प` enums whose choices can have values, with `परीक्ष्य` / `यदा` to tell them apart.
+- **Modules**: `आयात गणितम्।` loads `गणितम्.सङ्` from the same folder, and its names are used as `गणितम्.वर्गः(५)`.
 - **Ownership**: Rust-inspired move semantics, immutable borrowing (`ऋण`), and mutable borrowing (`चलऋण`).
 - **Dual Runtime & Studio**: Compiled `sankode`, dynamic `sanskript` REPL, and web `sankode-studio`.
 
@@ -138,7 +139,7 @@ Measured in one run on an Intel Core i9-13900H running Windows 11, with MSVC 19.
 
 - **The ownership checker has gaps.** Values read from a `सूची` whose element type is not known are not followed, so a list inside such a list can have two owners. `सूची_सृज` with a list or structure as the initial value repeats the same one, and does not copy it. The checker also rejects some valid programs, because a borrow lasts until the end of the block of its variable, and borrowing one field borrows the whole structure.
 - **Memory is freed by reference counting,** in the interpreter and in native code, and not by the ownership checker. A list made to contain itself, which is possible through an untyped `सूची`, is never freed.
-- **The language is incomplete.** There are no modules, and `गुण` is reserved but not implemented. A constant (`स्थिर`) cannot be a list, a structure or a choice of an enum. Enums whose choices have values cannot be compared with `==`.
+- **The language is incomplete.** `गुण` is reserved but not implemented. Modules are found only in the folder of the program, everything in them is visible, and Sankode Studio cannot load them. A constant (`स्थिर`) cannot be a list, a structure or a choice of an enum. Enums whose choices have values cannot be compared with `==`.
 - **Calls can nest at most 10,000 deep.** Going deeper stops the program with an error, in the interpreter and in native code.
 - **The smaller integer types have no arithmetic.** Types such as `पूर्ण३२` and `अपू८` accept literals that fit, and can be stored, passed, and compared, but not added or converted.
 
@@ -154,6 +155,7 @@ sankode/
 │   ├── sankode-core/       # Devanagari numerals, tokens, AST, span tracking
 │   ├── sankode-lexer/      # UTF-8 Devanagari tokenizer & Unicode NFKC normalization
 │   ├── sankode-parser/     # Brace-free recursive descent & Pratt parser
+│   ├── sankode-modules/    # Loads the files of a program and joins them into one
 │   ├── sankode-semantics/  # Static type checker & immutability analysis
 │   ├── sankode-borrowck/   # Simplified ownership (move) & borrow checker
 │   ├── sankode-codegen/    # Native backend: generates C and invokes a C compiler
@@ -178,6 +180,8 @@ sankode/
     │   ├── shakuntala_llm.c     # Standalone C99/C11 Bigram equivalent
     │   ├── shakuntala_relu_llm.py # Python Multi-Layer Perceptron with ReLU
     │   └── shakuntala_relu_llm.c  # C99/C11 Multi-Layer Perceptron with ReLU
+    ├── ज्यामितिः.सङ्         # A module: shapes and their areas
+    ├── मण्डल_प्रदर्शनम्.सङ्   # Loads that module and uses it
     ├── स्वामित्व_प्रदर्शनम्.सङ् # Ownership & borrowing demonstration
     ├── शाकुन्तल_भाषा_प्रतिरूप.सङ् # Basic character-level language model (4 verses)
     ├── शाकुन्तल_सम्पूर्ण_प्रतिरूप.सङ् # Bigram model: File I/O, Save/Load Weights & Inference

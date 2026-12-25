@@ -24,6 +24,7 @@ pub enum TokenKind {
     Yavat,      // यावत् (while)
     Pratyeka,   // प्रत्येक (for each)
     Pariksya,   // परीक्ष्य (match)
+    Ayata,      // आयात (import)
     Iti,        // इति (end / block close)
     Prati,      // प्रति (return)
     Bhanga,     // भङ्ग (break)
@@ -89,6 +90,7 @@ impl TokenKind {
             "यावत्" => Some(TokenKind::Yavat),
             "प्रत्येक" => Some(TokenKind::Pratyeka),
             "परीक्ष्य" => Some(TokenKind::Pariksya),
+            "आयात" => Some(TokenKind::Ayata),
             "इति" => Some(TokenKind::Iti),
             "प्रति" => Some(TokenKind::Prati),
             "भङ्ग" => Some(TokenKind::Bhanga),
@@ -122,6 +124,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Yavat => write!(f, "यावत्"),
             TokenKind::Pratyeka => write!(f, "प्रत्येक"),
             TokenKind::Pariksya => write!(f, "परीक्ष्य"),
+            TokenKind::Ayata => write!(f, "आयात"),
             TokenKind::Iti => write!(f, "इति"),
             TokenKind::Prati => write!(f, "प्रति"),
             TokenKind::Bhanga => write!(f, "भङ्ग"),

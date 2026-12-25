@@ -1,0 +1,19 @@
+[package]
+name = "sankode-modules"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Loads the modules of a Sankode program and joins them into one program"
+
+[dependencies]
+sankode-core = { path = "../sankode-core" }
+sankode-lexer = { path = "../sankode-lexer" }
+sankode-parser = { path = "../sankode-parser" }
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+sankode-eval = { path = "../sankode-eval" }
+sankode-semantics = { path = "../sankode-semantics" }
+sankode-borrowck = { path = "../sankode-borrowck" }

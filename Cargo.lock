@@ -376,7 +376,7 @@ dependencies = [
  "sankode-core",
  "sankode-eval",
  "sankode-lexer",
- "sankode-parser",
+ "sankode-modules",
  "sankode-semantics",
  "sankode-studio",
 ]
@@ -389,6 +389,7 @@ dependencies = [
  "sankode-core",
  "sankode-eval",
  "sankode-lexer",
+ "sankode-modules",
  "sankode-parser",
  "sankode-semantics",
  "thiserror",
@@ -426,6 +427,20 @@ name = "sankode-lexer"
 version = "0.1.0"
 dependencies = [
  "sankode-core",
+ "thiserror",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "sankode-modules"
+version = "0.1.0"
+dependencies = [
+ "sankode-borrowck",
+ "sankode-core",
+ "sankode-eval",
+ "sankode-lexer",
+ "sankode-parser",
+ "sankode-semantics",
  "thiserror",
  "unicode-normalization",
 ]
@@ -478,8 +493,7 @@ dependencies = [
  "sankode-core",
  "sankode-eval",
  "sankode-ime",
- "sankode-lexer",
- "sankode-parser",
+ "sankode-modules",
 ]
 
 [[package]]

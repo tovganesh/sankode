@@ -137,6 +137,7 @@ impl Transliterator {
             "yavat" | "yAvat" => Some("यावत्"),
             "pratyeka" => Some("प्रत्येक"),
             "parikshya" => Some("परीक्ष्य"),
+            "ayata" | "AyAta" => Some("आयात"),
             "yada" | "yadA" => Some("यदा"),
             "iti" => Some("इति"),
             "prati" => Some("प्रति"),
@@ -336,6 +337,7 @@ mod tests {
         assert_eq!(Transliterator::to_devanagari("anyathayadi anyathAyadi"), "अन्यथायदि अन्यथायदि");
         assert_eq!(Transliterator::to_devanagari("pratyeka ka madhye 0..5"), "प्रत्येक क मध्ये ०..५");
         assert_eq!(Transliterator::to_devanagari("parikshya ka yada kha"), "परीक्ष्य क यदा ख");
+        assert_eq!(Transliterator::to_devanagari("ayata AyAta"), "आयात आयात");
     }
 
     #[test]

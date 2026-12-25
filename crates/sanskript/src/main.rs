@@ -1,11 +1,11 @@
 use clap::Parser as ClapParser;
 use colored::Colorize;
+use sankode_core::{Program, TopLevelItem};
 use sankode_eval::{Interpreter, Value};
 use sankode_ime::Transliterator;
-use sankode_lexer::Lexer;
-use sankode_parser::Parser;
+use sankode_modules::{LoadError, Loader};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(ClapParser)]
 #[command(name = "sanskript")]
@@ -35,7 +35,7 @@ fn main() {
         } else {
             code
         };
-        run_code(&actual_code);
+        run_code(&actual_code, Path::new(""));
     } else if let Some(file) = cli.file {
         run_file(&file, cli.ime);
     } else {
@@ -43,42 +43,26 @@ fn main() {
     }
 }
 
-fn run_file(path: &PathBuf, ime: bool) {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{} संचिका न प्राप्ता (File error): {}", "दोषः:".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
-
-    let source = if ime {
-        Transliterator::to_devanagari(&raw)
-    } else {
-        raw
-    };
-
-    run_code(&source);
+fn run_file(path: &Path, ime: bool) {
+    if !ime {
+        return run_program(sankode_modules::load(path));
+    }
+    match fs::read_to_string(path) {
+        Ok(raw) => run_code(&Transliterator::to_devanagari(&raw), path.parent().unwrap_or(Path::new(""))),
+        Err(e) => run_program(Err(LoadError::File(e.to_string()))),
+    }
 }
 
-fn run_code(source: &str) {
-    let mut lexer = Lexer::new(source);
-    let tokens = match lexer.tokenize() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{} {}", "पदच्छेदे दोषः (Lexer error):".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
+/// Runs source text whose modules are in `folder`.
+fn run_code(source: &str, folder: &Path) {
+    run_program(Loader::new(folder).read(source));
+}
 
-    let mut parser = Parser::new(tokens);
-    let program = match parser.parse_program() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{} {}", "वाक्यरचनादोषः (Parser error):".red().bold(), e);
-            std::process::exit(1);
-        }
-    };
+fn run_program(program: Result<Program, LoadError>) {
+    let program = program.unwrap_or_else(|e| {
+        eprintln!("{} {}", e.heading().red().bold(), e);
+        std::process::exit(1);
+    });
 
     let mut interpreter = Interpreter::new();
     interpreter.load_program(&program);
@@ -98,6 +82,7 @@ fn run_repl(mut ime_enabled: bool) {
 
     let mut rl = rustyline::DefaultEditor::new().expect("Failed to initialize readline");
     let mut interpreter = Interpreter::new();
+    let mut loader = Loader::new("");
 
     loop {
         let prompt = if ime_enabled {
@@ -145,66 +130,61 @@ fn run_repl(mut ime_enabled: bool) {
                     actual_line
                 };
 
-                let mut lexer = Lexer::new(&with_danda);
-                match lexer.tokenize() {
-                    Ok(tokens) => {
-                        let mut parser = Parser::new(tokens).with_enums(interpreter.enums.keys().cloned());
-                        match parser.parse_program() {
-                            Ok(prog) => {
-                                // Execute program incrementally into persistent global environment
-                                interpreter.constants.extend(prog.items.iter().filter_map(|item| match item {
-                                    sankode_core::TopLevelItem::Constant(constant) => Some(constant.clone()),
-                                    _ => None,
-                                }));
-                                if let Err(e) = interpreter.define_constants() {
-                                    eprintln!("{} {}", "दोषः:".red(), e);
-                                    continue;
+                let before = loader.clone();
+                match loader.read(&with_danda) {
+                    Ok(prog) => {
+                        // Execute program incrementally into persistent global environment
+                        interpreter.constants.extend(prog.items.iter().filter_map(|item| match item {
+                            TopLevelItem::Constant(constant) => Some(constant.clone()),
+                            _ => None,
+                        }));
+                        if let Err(e) = interpreter.define_constants() {
+                            loader = before;
+                            eprintln!("{} {}", "दोषः:".red(), e);
+                            continue;
+                        }
+                        for item in prog.items {
+                            match item {
+                                TopLevelItem::Constant(constant) => {
+                                    println!("{} {}", "स्थिरं संदृष्टम्:".green(), constant.name);
                                 }
-                                for item in prog.items {
-                                    match item {
-                                        sankode_core::TopLevelItem::Constant(constant) => {
-                                            println!("{} {}", "स्थिरं संदृष्टम्:".green(), constant.name);
-                                        }
-                                        sankode_core::TopLevelItem::Function(func) => {
-                                            println!("{} {}", "क्रिया संदृष्टा:".green(), func.name);
-                                            interpreter.functions.insert(func.name.clone(), func);
-                                        }
-                                        sankode_core::TopLevelItem::Struct(s) => {
-                                            println!("{} {}", "संरचना संदृष्टा:".green(), s.name);
-                                            interpreter.structs.insert(s.name.clone(), s);
-                                        }
-                                        sankode_core::TopLevelItem::Enum(declared) => {
-                                            println!("{} {}", "विकल्पः संदृष्टः:".green(), declared.name);
-                                            interpreter.enums.insert(declared.name.clone(), declared);
-                                        }
-                                        sankode_core::TopLevelItem::Impl(imp) => {
-                                            println!("{} {}", "विधानं संदृष्टम्:".green(), imp.target);
-                                            for method in imp.methods {
-                                                interpreter.methods.insert(
-                                                    (imp.target.clone(), method.name.clone()),
-                                                    method,
-                                                );
-                                            }
-                                        }
-                                        sankode_core::TopLevelItem::Statement(stmt) => {
-                                            match interpreter.eval_statement(&stmt) {
-                                                Ok(Some(val)) => {
-                                                    if val != Value::Unit {
-                                                        println!("{}", val.display_devanagari().cyan().bold());
-                                                    }
-                                                }
-                                                Ok(None) => {}
-                                                Err(e) => eprintln!("{} {}", "दोषः:".red(), e),
-                                            }
-                                        }
-                                        sankode_core::TopLevelItem::Comment(_) => {}
+                                TopLevelItem::Function(func) => {
+                                    println!("{} {}", "क्रिया संदृष्टा:".green(), func.name);
+                                    interpreter.functions.insert(func.name.clone(), func);
+                                }
+                                TopLevelItem::Struct(s) => {
+                                    println!("{} {}", "संरचना संदृष्टा:".green(), s.name);
+                                    interpreter.structs.insert(s.name.clone(), s);
+                                }
+                                TopLevelItem::Enum(declared) => {
+                                    println!("{} {}", "विकल्पः संदृष्टः:".green(), declared.name);
+                                    interpreter.enums.insert(declared.name.clone(), declared);
+                                }
+                                TopLevelItem::Impl(imp) => {
+                                    println!("{} {}", "विधानं संदृष्टम्:".green(), imp.target);
+                                    for method in imp.methods {
+                                        interpreter.methods.insert(
+                                            (imp.target.clone(), method.name.clone()),
+                                            method,
+                                        );
                                     }
                                 }
+                                TopLevelItem::Statement(stmt) => {
+                                    match interpreter.eval_statement(&stmt) {
+                                        Ok(Some(val)) => {
+                                            if val != Value::Unit {
+                                                println!("{}", val.display_devanagari().cyan().bold());
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => eprintln!("{} {}", "दोषः:".red(), e),
+                                    }
+                                }
+                                TopLevelItem::Comment(_) => {}
                             }
-                            Err(e) => eprintln!("{} {}", "वाक्यरचनादोषः:".red(), e),
                         }
                     }
-                    Err(e) => eprintln!("{} {}", "पदच्छेदे दोषः:".red(), e),
+                    Err(e) => eprintln!("{} {}", e.heading().red(), e),
                 }
             }
             Err(_) => {
