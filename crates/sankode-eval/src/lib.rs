@@ -378,6 +378,10 @@ impl Interpreter {
                         break;
                     }
 
+                    // Otherwise the statements in the body are counted.
+                    if body.is_empty() {
+                        self.count_step()?;
+                    }
                     match self.execute_block(body, &env)? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
@@ -1115,6 +1119,17 @@ mod tests {
             }
             _ => panic!("Expected StepLimitExceeded error"),
         }
+    }
+
+    #[test]
+    fn test_endless_loop_without_a_body_is_limited() {
+        let code = "क्रिया मुख्य() -> रिक्त\nयावत् सत्यम्\nइति\nइति\n";
+        let program = Parser::new(Lexer::new(code).tokenize().unwrap()).parse_program().unwrap();
+
+        let mut interp = Interpreter::new();
+        interp.max_steps = Some(100);
+        interp.load_program(&program);
+        assert_eq!(interp.run_main(), Err(RuntimeError::StepLimitExceeded(100)));
     }
 
     #[test]
