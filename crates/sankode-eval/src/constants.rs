@@ -1,7 +1,7 @@
 //! Works out the values of स्थिर constants, before anything else runs.
 
 use crate::{Env, Interpreter, RuntimeError, Value};
-use sankode_core::{ConstantDecl, Expr, ExprKind, Program, Span, TopLevelItem};
+use sankode_core::{ConstantDecl, EnumDecl, Expr, ExprKind, Program, Span, TopLevelItem};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use thiserror::Error;
 pub enum ConstantError {
     #[error("स्थिर-दोषः: '{name}' स्वस्मिन् एव आश्रितम् (Constant depends on itself) at {span}")]
     Circular { name: String, span: Span },
-    #[error("स्थिर-दोषः: '{name}' इत्यस्य मानं केवलं स्थिरेभ्यः गण्यते (A constant is calculated only from numbers, texts, booleans and other constants) at {span}")]
+    #[error("स्थिर-दोषः: '{name}' इत्यस्य मानं केवलं स्थिरेभ्यः गण्यते (A constant is made only of values and other constants) at {span}")]
     NotConstant { name: String, span: Span },
     #[error("स्थिर-दोषः: '{name}' गणयितुं न शक्यते (Cannot calculate constant) at {span}: {reason}")]
     Failed { name: String, reason: Box<RuntimeError>, span: Span },
@@ -25,15 +25,21 @@ pub fn constant_values(program: &Program) -> Result<Vec<(String, Value)>, Consta
         TopLevelItem::Constant(constant) => Some(constant),
         _ => None,
     });
-    calculate(&constants.collect::<Vec<_>>(), &HashMap::new())
+    let enums = program.items.iter().filter_map(|item| match item {
+        TopLevelItem::Enum(declared) => Some((declared.name.clone(), declared.clone())),
+        _ => None,
+    });
+    calculate(&constants.collect::<Vec<_>>(), &HashMap::new(), &enums.collect())
 }
 
 /// Calculates `constants`, which may use each other and those in `known`.
 pub(crate) fn calculate(
     constants: &[&ConstantDecl],
     known: &HashMap<String, Value>,
+    enums: &HashMap<String, EnumDecl>,
 ) -> Result<Vec<(String, Value)>, ConstantError> {
     let mut calculator = Interpreter::new();
+    calculator.enums = enums.clone();
     let env = Rc::new(RefCell::new(Env::new()));
     for (name, value) in known {
         env.borrow_mut().define(name.clone(), value.clone(), false);
@@ -43,15 +49,43 @@ pub(crate) fn calculate(
     for index in in_order(constants, known)? {
         let ConstantDecl { name, value, .. } = constants[index];
         let (name, span) = (name.clone(), value.span);
-        let value = match calculator.eval_expr(value, env.clone()) {
-            Ok(Value::Float(number)) if !number.is_finite() => return Err(ConstantError::NotFinite { name, span }),
-            Ok(value) => value,
-            Err(reason) => return Err(ConstantError::Failed { name, reason: Box::new(reason), span }),
-        };
+        let failed = |reason| ConstantError::Failed { name: name.clone(), reason: Box::new(reason), span };
+        for part in plain_parts(value) {
+            match calculator.eval_expr(part, env.clone()).map_err(failed)? {
+                Value::Float(number) if !number.is_finite() => return Err(ConstantError::NotFinite { name, span: part.span }),
+                _ => {}
+            }
+        }
+        let value = calculator.eval_expr(value, env.clone()).map_err(failed)?;
         env.borrow_mut().define(name.clone(), value.clone(), false);
         values.push((name, value));
     }
     Ok(values)
+}
+
+/// The parts of the lists, structures and choices in `expr` that hold no others,
+/// or `expr` itself.
+fn plain_parts(expr: &Expr) -> Vec<&Expr> {
+    let mut plain = Vec::new();
+    let mut waiting = vec![expr];
+    while let Some(expr) = waiting.pop() {
+        match held(expr) {
+            Some(parts) => waiting.extend(parts.into_iter().rev()),
+            None => plain.push(expr),
+        }
+    }
+    plain
+}
+
+/// What a list, structure or choice is made of, or `None` for any other expression.
+fn held(expr: &Expr) -> Option<Vec<&Expr>> {
+    match &expr.kind {
+        ExprKind::ArrayLiteral(elements) => Some(elements.iter().collect()),
+        ExprKind::StructInit { fields, .. } | ExprKind::Choice { fields, .. } => {
+            Some(fields.iter().map(|(_, value)| value).collect())
+        }
+        _ => None,
+    }
 }
 
 /// Puts every constant after the ones it uses.
@@ -123,6 +157,9 @@ fn find_names<'e>(
             find_names(left, found)?;
             find_names(right, found)
         }
-        _ => found(None, expr.span),
+        _ => match held(expr) {
+            Some(parts) => parts.into_iter().try_for_each(|part| find_names(part, found)),
+            None => found(None, expr.span),
+        },
     }
 }

@@ -40,6 +40,8 @@ Sankode is built on four design principles:
 
 You can write Sankode using any standard Devanagari keyboard (InScript or Google Input Tools). Additionally, Sankode includes **`sankode-ime`**, a phonetic transliterator similar to ITRANS:
 
+Some keyboards and web pages add zero-width joiners (ZWJ and ZWNJ), which only change how a conjunct is drawn. Sankode ignores them inside names and keywords, so both spellings are the same name. In a string they are kept.
+
 ### Quick Transliteration Reference:
 
 | Roman Input | Devanagari Output | Meaning / Role |
@@ -119,14 +121,25 @@ Sankode is strongly and statically typed:
 | प्रकारः (Type) | विवरणम् (Description) | उदाहरणम् (Example) |
 |---|---|---|
 | `पूर्ण६४` | 64-bit signed integer | `४२`, `-१००`, `०` |
-| `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२` | Smaller signed integers (no arithmetic yet) | `मान क: पूर्ण३२ = ४२।` |
-| `अपू८`, `अपू१६`, `अपू३२`, `अपू६४` | Unsigned integers (no arithmetic yet) | `मान र: अपू८ = २५५।` |
+| `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२` | Smaller signed integers | `मान क: पूर्ण३२ = ४२।` |
+| `अपू८`, `अपू१६`, `अपू३२`, `अपू६४` | Unsigned integers | `मान र: अपू८ = २५५।` |
 | `अंश६४` | 64-bit IEEE-754 floating point | `३.१४१५९`, `-०.५`, `१०.०` |
+| `अंश३२` | 32-bit IEEE-754 floating point | `मान त = अंश३२(०.१)।` |
 | `सूत्र` | UTF-8 String literal | `"नमस्ते जगत्"`, `"सङ्कोडः"` |
 | `द्वैध` | Boolean (`सत्यम्` or `मिथ्या`) | `सत्यम्` (true), `मिथ्या` (false) |
 | `रिक्त` | Unit type (equivalent to Rust `()`) | Return type of void functions |
 
 An integer literal is `पूर्ण६४` unless another integer type is expected, and it must fit that type: `मान र: अपू८ = २५६।` is an error. `अपू६४` holds values only up to the largest `पूर्ण६४`.
+
+The smaller number types are for storing values. Calculations with them give a `पूर्ण६४`, or an `अंश६४` for `अंश३२`, and a smaller value can be used wherever one of these is needed. To go back, use the name of the type as a function. If the integer does not fit, the program stops with an error. `अंश३२` rounds to the nearest value it can hold:
+
+```sankode
+मान विकार्य र: अपू८ = २००।
+मान योगः = र + १००।      ॥ पूर्ण६४: ३०० ॥
+र = अपू८(र + ५५)।        ॥ २५५ ॥
+॥ र = र + १।        <-- प्रकारदोषः! पूर्ण६४ अपू८ न भवति ॥
+॥ र = अपू८(र + १)।  <-- अतिप्रवाहः! '२५६' न माति ॥
+```
 
 ---
 
@@ -166,9 +179,22 @@ A `स्थिर` gives a name to a fixed value that the whole program can use
 ```
 
 - Constants are written outside functions and blocks, in any order.
-- The value may use numbers, strings, `सत्यम्` and `मिथ्या`, other constants, and operators. Variables, function calls, lists, and structures are not allowed.
+- The value may use numbers, strings, `सत्यम्` and `मिथ्या`, other constants, operators, and lists, structures and choices of enums made of these. Variables and function calls are not allowed.
 - All values are worked out before the program runs. A division by zero, a value too large for its type, or a constant that depends on itself is therefore an error even if the constant is never used.
-- A constant never changes and is never moved, so a string constant can be passed to any number of functions.
+- A constant never changes and is never moved, so a string constant can be passed to any number of functions. A list or structure is made once and can only be lent:
+
+  ```sankode
+  स्थिर मासाः = ["चैत्रः", "वैशाखः", "ज्येष्ठः"]।
+  स्थिर दिनानि: सूची[अपू८] = [३०, ३१, ३१]।
+
+  क्रिया मुख्य() -> रिक्त
+      प्रत्येक इ मध्ये ०..सूची_दैर्घ्यम्(मासाः)
+          मुद्रय(मासाः[इ], ": ", दिनानि[इ])।
+      इति
+      मान सर्वे = ऋण मासाः।      ॥ 'ऋण' विना दोषः (an error without ऋण) ॥
+      मुद्रय(सर्वे)।
+  इति
+  ```
 - No other constant or top-level variable can have the same name. A parameter or a variable inside a function or block can, and hides the constant there.
 
 ---
@@ -211,6 +237,8 @@ If a function does not return a value, its return type is `रिक्त`:
     मुद्रय("सामान्यम्")।
 इति
 ```
+
+A condition must be a `द्वैध`. A number is not one, so write `यदि अङ्क != ०` and not `यदि अङ्क`.
 
 The conditions are tried in order, and only the first branch that holds runs. There may be any number of `अन्यथायदि` branches, and one `इति` closes them all.
 
@@ -470,8 +498,38 @@ The name of the `गुण` can then be used wherever a type is written, and sta
 - The compiler must be told that a list is for a `गुण`: `मान स: सूची[मापनीय] = …`. A `सूची[चतुरस्रम्]` cannot be used as a `सूची[मापनीय]`, because other types could then be added to it.
 - Values of a `गुण` have one owner, even if the value is an enum that is otherwise copied, and cannot be compared with `==` or examined with `परीक्ष्य`.
 - A type gets each method only once, so two of its `विधान` cannot have methods with the same name.
-- A type that contains references (`ऋण`) cannot have a `गुण`, and neither can the built-in types.
+- A type that contains references (`ऋण`) cannot have a `गुण`.
 - A `गुण` of a module is used as `विधान चतुरस्रम्: गणितम्.मापनीय`. A type of a module gets its `गुण` in that module.
+
+Numbers, strings and booleans can have methods and a `गुण` too:
+
+```sankode
+गुण वाच्यम्
+    क्रिया वद(ऋण स्व) -> सूत्र।
+इति
+
+विधान पूर्ण६४: वाच्यम्
+    क्रिया वद(ऋण स्व) -> सूत्र
+        प्रति "सङ्ख्या " + स्व।
+    इति
+इति
+
+विधान सूत्र: वाच्यम्
+    क्रिया वद(ऋण स्व) -> सूत्र
+        प्रति "सूत्रम् " + स्व।
+    इति
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान सर्वे: सूची[वाच्यम्] = [५, "अ"]।
+    प्रत्येक व मध्ये सर्वे
+        मुद्रय(व.वद())।      ॥ सङ्ख्या ५, सूत्रम् अ ॥
+    इति
+    मुद्रय((७).वद())।        ॥ सङ्ख्या ७ ॥
+इति
+```
+
+The `विधान` is for `पूर्ण६४`, `अंश६४`, `सूत्र` or `द्वैध`. Smaller number types use the methods of `पूर्ण६४` or `अंश६४`. These values are never changed in place, so their methods cannot take `चलऋण स्व`.
 
 [`गुण_प्रदर्शनम्.सङ्`](../examples/गुण_प्रदर्शनम्.सङ्) is a complete example.
 
@@ -481,11 +539,7 @@ The name of the `गुण` can then be used wherever a type is written, and sta
 
 Sankode has a simplified ownership check inspired by Rust. It finds common mistakes at compile time, such as using a value after it has been moved.
 
-> **Note:** This check is not a guarantee of memory safety. Two gaps are known:
-> - A value read from a `सूची` whose element type is not known is not followed. Name the type, as in `सूची[पूर्ण६४]`, to have it checked.
-> - `सूची_सृज(३, [०])` puts the same inner list in all three places, and does not copy it.
->
-> Neither leads to a memory error at present, because both the interpreter and native binaries count references, and free a value only when nothing holds it any more.
+> **Note:** This check is not a proven guarantee of memory safety. The interpreter and native binaries also count references, and free a value only when nothing holds it any more.
 
 ### 9.1 Move Semantics (स्वामित्व-हस्तान्तरणम्)
 Assigning a non-copy value or passing it to another function transfers ownership:
@@ -530,13 +584,15 @@ Instead of moving ownership, you can borrow values:
 4. A borrowed value cannot be moved, and cannot be changed except through its `चलऋण`. It can still be read.
 5. A reference cannot outlive its value, so a function cannot return a reference to its own variable.
 
-A borrow bound to a variable lasts until the end of the block of that variable, or until the variable is given another value. It does not end at its last use as in Rust. A `चलऋण` passed to a function is only lent to it, and can be used again after the call.
+A borrow lasts while a variable that holds the reference may still be read. After its last use, the value can be changed or moved again. A `चलऋण` passed to a function is only lent to it, and can be used again after the call.
 
 ```sankode
 क्रिया मुख्य() -> रिक्त
     मान विकार्य धनम् = १०००।
     मान साक्षी = ऋण धनम्।
+    ॥ धनम् = ५००। <-- ऋणदोषः! 'साक्षी' अधः पठ्यते ॥
     मुद्रय("दृष्टं धनम् = ", साक्षी)।
+    धनम् = ५००।                  ॥ 'साक्षी' पुनः न पठ्यते, अतः साधु ॥
 इति
 ```
 
@@ -686,6 +742,8 @@ Sankode provides first-class dynamic lists with Devanagari bracket syntax:
 मुद्रय("परिवर्तितः मानः = ", सारणी[०])।
 ```
 
+The type of a list names what it holds, as in `सूची[सूत्र]` or `सूची[सूची[अंश६४]]`. A plain `सूची` can mix numbers, strings, booleans and choices without values. It cannot hold lists or structures. A variable declared as `सूची` gets the full type if its first value tells it, as in `मान स: सूची = [[१], [२]]।`.
+
 To let a function change a list, pass it as `चलऋण`:
 
 ```sankode
@@ -702,7 +760,7 @@ To let a function change a list, pass it as `चलऋण`:
 ```
 
 #### सूची-सम्बद्धाः क्रियाः (List Built-in Procedures)
-- `सूची_सृज(आकार: पूर्ण६४, प्रारम्भिक_मान: T) -> सूची`: Allocates a list of given length filled with an initial element.
+- `सूची_सृज(आकार: पूर्ण६४, प्रारम्भिक_मान: T) -> सूची`: Allocates a list of given length filled with an initial element. Each place gets its own copy, so `सूची_सृज(३, [०])` holds three separate lists. The result is a `सूची[T]` if `T` is a list, structure or enum with values.
 - `सूची_दैर्घ्यम्(सू: सूची) -> पूर्ण६४`: Returns the count of elements in the list.
 - `सूची_संयोजय(सू: सूची, मान: T) -> रिक्त`: Appends an element to the end of the list.
 - `सूची_संयोग(सू: सूची, विभाजक: सूत्र) -> सूत्र`: Joins elements of a list into a single delimited string.
@@ -739,6 +797,7 @@ For loss calculation, probabilities, and normalizations:
 - `वर्गमूल(क्ष: अंश६४) -> अंश६४`: Square root (sqrt(x)).
 - `पूर्णाङ्क(क्ष: अंश६४) -> पूर्ण६४`: Casts float (`अंश६४`) to integer (`पूर्ण६४`).
 - `अंशाङ्क(क्ष: पूर्ण६४) -> अंश६४`: Casts integer (`पूर्ण६४`) to float (`अंश६४`).
+- `पूर्ण८`, `पूर्ण१६`, `पूर्ण३२`, `पूर्ण६४`, `अपू८`, `अपू१६`, `अपू३२`, `अपू६४`, `अंश३२`, `अंश६४`: Convert a number to the type of that name (section ४).
 
 ### १२.४ बृहद्-भाषा-प्रतिरूपम् (Building an LLM from Scratch: Abhijnanasakuntalam)
 

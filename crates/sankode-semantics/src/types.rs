@@ -1,4 +1,4 @@
-use sankode_core::TypeAnnotation;
+use sankode_core::{integer_range, TypeAnnotation};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,19 +60,35 @@ impl Type {
         }
     }
 
-    /// The smallest and largest value of an integer type, or `None` for other
-    /// types. Integers are stored in 64 signed bits, which also caps अपू६४.
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Type::Purna8
+                | Type::Purna16
+                | Type::Purna32
+                | Type::Purna64
+                | Type::Apu8
+                | Type::Apu16
+                | Type::Apu32
+                | Type::Apu64
+        )
+    }
+
+    /// The smallest and largest value of an integer type, or `None` for other types.
     pub fn integer_range(&self) -> Option<(i128, i128)> {
+        if !self.is_integer() {
+            return None;
+        }
+        integer_range(&self.to_string()).map(|(low, high)| (low.into(), high.into()))
+    }
+
+    /// The type that calculations with a value of this type have. The smaller
+    /// number types are for storing values.
+    pub fn widened(self) -> Type {
         match self {
-            Type::Purna8 => Some((i8::MIN.into(), i8::MAX.into())),
-            Type::Purna16 => Some((i16::MIN.into(), i16::MAX.into())),
-            Type::Purna32 => Some((i32::MIN.into(), i32::MAX.into())),
-            Type::Purna64 => Some((i64::MIN.into(), i64::MAX.into())),
-            Type::Apu8 => Some((0, u8::MAX.into())),
-            Type::Apu16 => Some((0, u16::MAX.into())),
-            Type::Apu32 => Some((0, u32::MAX.into())),
-            Type::Apu64 => Some((0, i64::MAX.into())),
-            _ => None,
+            Type::Ansha32 => Type::Ansha64,
+            ty if ty.is_integer() => Type::Purna64,
+            ty => ty,
         }
     }
 
@@ -110,13 +126,28 @@ impl Type {
         }
     }
 
-    /// The name of a structure, enum or trait, also behind a reference.
-    pub fn declared_name(&self) -> Option<&str> {
+    /// The name under which the methods of this type are given, also behind a
+    /// reference. A small number has those of पूर्ण६४ or अंश६४.
+    pub fn name_for_methods(&self) -> Option<&str> {
         match self {
             Type::Struct(name) | Type::Enum { name, .. } | Type::Trait(name) => Some(name),
-            Type::Reference(inner) | Type::MutReference(inner) => inner.declared_name(),
+            Type::Reference(inner) | Type::MutReference(inner) => inner.name_for_methods(),
+            ty if ty.is_integer() => Some("पूर्ण६४"),
+            Type::Ansha32 | Type::Ansha64 => Some("अंश६४"),
+            Type::Sutra => Some("सूत्र"),
+            Type::Dvaidha => Some("द्वैध"),
             _ => None,
         }
+    }
+
+    /// Whether this is a number, a boolean, a choice without values or a string.
+    /// Only these can be in a list whose element type is not named.
+    pub fn is_plain(&self) -> bool {
+        (self.is_copy() && !self.is_reference()) || matches!(self, Type::Sutra | Type::Unknown)
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Type::Soochi(_) | Type::SoochiAny)
     }
 
     pub fn is_reference(&self) -> bool {
