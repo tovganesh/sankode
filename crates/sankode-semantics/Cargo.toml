@@ -10,5 +10,6 @@ description = "Type system, symbol resolution, and semantic analysis for Sankode
 sankode-core = { path = "../sankode-core" }
 sankode-lexer = { path = "../sankode-lexer" }
 sankode-parser = { path = "../sankode-parser" }
+sankode-eval = { path = "../sankode-eval" }
 thiserror = { workspace = true }
 colored = { workspace = true }

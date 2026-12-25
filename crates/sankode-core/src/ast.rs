@@ -10,8 +10,18 @@ pub enum TopLevelItem {
     Function(FunctionDecl),
     Struct(StructDecl),
     Impl(ImplBlock),
+    Constant(ConstantDecl),
     Statement(Statement),
     Comment(String),
+}
+
+/// स्थिर name [: Type] = value।
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub type_ann: Option<TypeAnnotation>,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

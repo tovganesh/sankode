@@ -152,8 +152,19 @@ fn run_repl(mut ime_enabled: bool) {
                         match parser.parse_program() {
                             Ok(prog) => {
                                 // Execute program incrementally into persistent global environment
+                                interpreter.constants.extend(prog.items.iter().filter_map(|item| match item {
+                                    sankode_core::TopLevelItem::Constant(constant) => Some(constant.clone()),
+                                    _ => None,
+                                }));
+                                if let Err(e) = interpreter.define_constants() {
+                                    eprintln!("{} {}", "दोषः:".red(), e);
+                                    continue;
+                                }
                                 for item in prog.items {
                                     match item {
+                                        sankode_core::TopLevelItem::Constant(constant) => {
+                                            println!("{} {}", "स्थिरं संदृष्टम्:".green(), constant.name);
+                                        }
                                         sankode_core::TopLevelItem::Function(func) => {
                                             println!("{} {}", "क्रिया संदृष्टा:".green(), func.name);
                                             interpreter.functions.insert(func.name.clone(), func);

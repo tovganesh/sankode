@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use sankode_core::ast::*;
+use sankode_core::{ast::*, Span};
+use sankode_eval::{constant_values, ConstantError, Value};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -19,6 +20,8 @@ pub enum CodegenError {
     NoCompiler,
     #[error("Codegen error: {0}")]
     General(String),
+    #[error("{0}")]
+    Constant(#[from] ConstantError),
 }
 
 pub fn mangle_ident(s: &str) -> String {
@@ -157,6 +160,8 @@ pub struct CodeGenerator {
     /// The function being generated, as `kinds` knows it.
     body: usize,
     struct_defs: HashMap<String, StructDecl>,
+    /// The value of each constant, as a literal.
+    constants: HashMap<String, Expr>,
     /// C names of top-level variables, which every function can see.
     globals: HashMap<String, String>,
     /// C names of the local variables in scope, innermost block last.
@@ -200,9 +205,30 @@ fn c_string(s: &str) -> String {
     out
 }
 
+/// The value of a constant, as if it were written in the program.
+fn literal(value: Value) -> Expr {
+    let kind = match value {
+        Value::Integer(i) => ExprKind::DevanagariInteger(i, String::new()),
+        Value::Float(f) => ExprKind::DevanagariFloat(f, String::new()),
+        Value::String(s) => ExprKind::StringLiteral(s),
+        Value::Bool(b) => ExprKind::BoolLiteral(b),
+        _ => unreachable!("constants are plain values and texts"),
+    };
+    Expr { kind, span: Span::default() }
+}
+
+fn c_int(i: i64) -> String {
+    match i {
+        // C reads the digits first, and they alone would be too large.
+        i64::MIN => format!("({}LL - 1)", i + 1),
+        _ => format!("{}LL", i),
+    }
+}
+
 fn c_float(f: f64) -> String {
     if f.is_finite() {
-        format!("{:?}", f) // shortest text that reads back as the same value
+        let digits = format!("{:?}", f); // shortest text that reads back as the same value
+        if f.is_sign_negative() { format!("({})", digits) } else { digits }
     } else {
         "HUGE_VAL".to_string()
     }
@@ -274,10 +300,12 @@ fn contains_call(expr: &Expr) -> bool {
 }
 
 impl CodeGenerator {
-    pub fn new(program: &Program) -> Self {
-        CodeGenerator {
+    pub fn new(program: &Program) -> Result<Self, CodegenError> {
+        let constants = constant_values(program)?.into_iter().map(|(name, value)| (name, literal(value))).collect();
+        Ok(CodeGenerator {
             current_struct: None,
-            kinds: Kinds::of(program),
+            kinds: Kinds::of(program, &constants),
+            constants,
             body: TOP_LEVEL,
             struct_defs: HashMap::new(),
             globals: HashMap::new(),
@@ -287,7 +315,7 @@ impl CodeGenerator {
             literals: String::new(),
             next_name: 0,
             pad: String::new(),
-        }
+        })
     }
 
     fn fresh_name(&mut self, suffix: &str) -> String {
@@ -341,7 +369,7 @@ impl CodeGenerator {
                 TopLevelItem::Statement(stmt) => {
                     top_stmts.push(stmt.clone());
                 }
-                TopLevelItem::Comment(_) => {}
+                TopLevelItem::Constant(_) | TopLevelItem::Comment(_) => {}
             }
         }
 
@@ -932,7 +960,7 @@ int main(int argc, char** argv) {{
         // The same, from a runtime function that returns a `SnkValue`.
         let from_runtime = |kind: Kind, code: String| new_value(kind, unboxed(&code, kind));
         match &expr.kind {
-            ExprKind::DevanagariInteger(i, _) => new_value(Kind::Int, format!("{}LL", i)),
+            ExprKind::DevanagariInteger(i, _) => new_value(Kind::Int, c_int(*i)),
             ExprKind::DevanagariFloat(f, _) => new_value(Kind::Float, c_float(*f)),
             ExprKind::BoolLiteral(b) => new_value(Kind::Bool, if *b { "true" } else { "false" }.to_string()),
             ExprKind::StringLiteral(s) => {
@@ -947,12 +975,17 @@ int main(int argc, char** argv) {{
                 Ok(Generated { code, held: Held::Uncounted, kind: Kind::Any })
             }
             ExprKind::Identifier(id) => {
+                let is_local = (id == "स्व" && self.current_struct.is_some())
+                    || self.scopes.iter().any(|scope| scope.names.contains_key(id));
+                if let (false, Some(value)) = (is_local, self.constants.get(id)) {
+                    let value = value.clone();
+                    return self.gen_expr(&value, pre);
+                }
                 let code = match &self.current_struct {
                     Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
                     _ => self.variable_name(id),
                 };
                 let kind = self.kinds.variable(self.body, id);
-                let is_local = id == "स्व" || self.scopes.iter().any(|scope| scope.names.contains_key(id));
                 let held = match kind {
                     Kind::Any if is_local => Held::ByLocal,
                     Kind::Any => Held::Elsewhere,
@@ -1326,7 +1359,7 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 }
 
 pub fn generate_c_source(program: &Program) -> Result<String, CodegenError> {
-    let mut cg = CodeGenerator::new(program);
+    let mut cg = CodeGenerator::new(program)?;
     cg.generate_c(program)
 }
 

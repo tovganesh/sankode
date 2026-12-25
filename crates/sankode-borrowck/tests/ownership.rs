@@ -456,3 +456,25 @@ fn a_call_in_for_each_cannot_change_its_top_level_list() {
     assert_eq!(through("मुद्रय(क)।"), Ok(()));
     assert_eq!(through("वर्धय()।"), rejected("MutateWhileBorrowed", "सर्वे"));
 }
+
+// --- स्थिर --------------------------------------------------------------------
+
+#[test]
+fn a_constant_can_be_used_again_and_again() {
+    let with = |main: &str| check(&format!("स्थिर ना = \"अ\"।\nक्रिया वद(स: सूत्र) -> सूत्र\nप्रति स।\nइति\n{}", main));
+    assert_eq!(with("मान क = ना।\nमान ख = ना।\nमुद्रय(वद(ना), वद(ना), क, ख)।\n"), Ok(()));
+    assert_eq!(with("क्रिया मुख्य() -> रिक्त\nप्रत्येक इ मध्ये ०..२\nमान क = वद(ना)।\nइति\nमान र = ऋण ना।\nमुद्रय(र, वद(ना))।\nइति\n"), Ok(()));
+}
+
+#[test]
+fn a_reference_to_a_constant_can_go_anywhere() {
+    let source = "स्थिर ना = \"अ\"।\nक्रिया नाम_देहि() -> ऋण सूत्र\nप्रति ऋण ना।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमान ख = \"ख\"।\nमान विकार्य र = ऋण ख।\nयदि सत्यम्\nर = ऋण ना।\nइति\nमुद्रय(र)।\nइति\n";
+    assert_eq!(check(source), Ok(()));
+}
+
+#[test]
+fn a_variable_that_hides_a_constant_is_followed() {
+    let source = "स्थिर ना = \"अ\"।\nक्रिया मुख्य() -> रिक्त\nमान ना = \"ख\"।\nमान क = ना।\nमुद्रय(ना)।\nइति\n";
+    assert_eq!(check(source), rejected("UseAfterMove", "ना"));
+}

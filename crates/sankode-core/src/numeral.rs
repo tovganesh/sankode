@@ -61,18 +61,14 @@ pub fn parse_devanagari_i64(s: &str) -> Result<i64, String> {
 }
 
 /// Formats an i64 integer into a Devanagari numeral string
-pub fn format_i64_devanagari(mut n: i64) -> String {
+pub fn format_i64_devanagari(n: i64) -> String {
     if n == 0 {
         return "०".to_string();
     }
 
     let is_negative = n < 0;
-    if is_negative {
-        n = -n;
-    }
-
     let mut digits = Vec::new();
-    let mut val = n as u64;
+    let mut val = n.unsigned_abs();
     while val > 0 {
         let d = (val % 10) as u32;
         digits.push(u32_to_devanagari_digit(d).unwrap());
@@ -132,5 +128,6 @@ mod tests {
         assert_eq!(format_i64_devanagari(10), "१०");
         assert_eq!(format_i64_devanagari(12345), "१२३४५");
         assert_eq!(format_i64_devanagari(-42), "-४२");
+        assert_eq!(format_i64_devanagari(i64::MIN), "-९२२३३७२०३६८५४७७५८०८");
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! These tests need a C compiler. Without one they print a notice and pass.
 
-use sankode_codegen::{compile_to_binary, generate_c_source, CodegenError};
+use sankode_codegen::{compile_to_binary, generate_c_source, mangle_ident, CodegenError};
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
 use sankode_parser::Parser;
@@ -884,4 +884,69 @@ fn a_parameter_changed_inside_for_each_leaves_the_callers_value_alone() {
          क्रिया मुख्य() -> रिक्त\nमान विकार्य क = [१]।\nमान विकार्य ख = [२]।\nअन्यत्(चलऋण क, चलऋण ख)।\nमुद्रय(क, ख)।\nइति\n",
         &["[१][९]"],
     );
+}
+
+// --- स्थिर --------------------------------------------------------------------
+
+#[test]
+fn constants_have_the_same_values() {
+    let source = "मुद्रय(द, \" \", ना)।\nस्थिर द = न * २ - १।\nस्थिर न = ३।\nस्थिर ऋ = -न।\nस्थिर अं = -१.५।\nस्थिर ना = \"अ\\n\\\"\" + अं।\nस्थिर स = न > २।\n\
+                  स्थिर लघु = -९२२३३७२०३६८५४७७५८०७ - १।\nस्थिर शू = -०.०।\n\
+                  संरचना पेटी\nम: पूर्ण६४।\nइति\nविधान पेटी\nक्रिया गु(स्व) -> पूर्ण६४\nप्रति स्व.म * न।\nइति\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\n\
+                  मुद्रय(न, \" \", ऋ, \" \", -ऋ, \" \", १ - ऋ, \" \", अं, \" \", -अं, \" \", १.० - अं, \" \", स, \" \", नहि स)।\n\
+                  मुद्रय(लघु, \" \", लघु + १, \" \", शू, \" \", १.० / शू < ०.०, \" \", न == ३, \" \", अं < शू)।\n\
+                  मुद्रय(पेटी(म: ऋ).गु(), [न, ऋ], [ना, ना + ना])।\n\
+                  प्रत्येक इ मध्ये ऋ..ऋ + २\nमुद्रय(इ * न)।\nइति\n\
+                  यावत् स\nभङ्ग।\nइति\nइति\n";
+    assert_prints(
+        source,
+        &[
+            "५ अ", "\"-१.५०००",
+            "३ -३ ३ ४ -१.५००० १.५००० २.५००० सत्यम् मिथ्या",
+            "-९२२३३७२०३६८५४७७५८०८ -९२२३३७२०३६८५४७७५८०७ -०.०००० सत्यम् सत्यम् सत्यम्",
+            "-९[३, -३][अ", "\"-१.५०००, अ", "\"-१.५०००अ", "\"-१.५०००]",
+            "-९", "-६",
+        ],
+    );
+}
+
+#[test]
+fn string_constants_can_be_stored_returned_and_replaced() {
+    // `run_both` checks that nothing is left, and nothing freed twice.
+    let source = "स्थिर ना = \"अ\" + १।\nसंरचना पेटी\nम: सूत्र।\nइति\n\
+                  क्रिया नाम_देहि() -> सूत्र\nप्रति ना।\nइति\nक्रिया वद(स: सूत्र) -> सूत्र\nप्रति स + \"!\"।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमान विकार्य क = ना।\nक = क + \"ख\"।\nमान विकार्य प = पेटी(म: ना)।\nप.म = नाम_देहि()।\n\
+                  मान विकार्य स = [ना]।\nसूची_संयोजय(स, ना)।\nस[०] = वद(ना)।\nप्रत्येक इ मध्ये ०..२\nक = ना।\nइति\nमुद्रय(क, प.म, स, सूत्र_वर्ण(ना, ०))।\nइति\n";
+    assert_prints(source, &["अ१अ१[अ१!, अ१]अ"]);
+}
+
+#[test]
+fn a_variable_that_hides_a_constant_keeps_its_own_value() {
+    let source = "स्थिर न = ३।\nक्रिया फ(न: सूत्र) -> सूत्र\nप्रति न + \"!\"।\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमुद्रय(न)।\nयदि न > २\nमान विकार्य न = \"अ\" + न।\nन = फ(न)।\nमुद्रय(न)।\nइति\nमुद्रय(न + १)।\nप्रत्येक न मध्ये [१.५]\nमुद्रय(न)।\nइति\nइति\n";
+    assert_prints(source, &["३", "अ३!", "४", "१.५०००"]);
+}
+
+#[test]
+fn number_constants_are_plain_c_numbers() {
+    let source = "स्थिर न = ३।\nस्थिर अं = न * २ > ५।\nस्थिर लघु = -९२२३३७२०३६८५४७७५८०७ - १।\n\
+                  क्रिया समम्(क: पूर्ण६४) -> पूर्ण६४\nप्रति क।\nइति\nक्रिया मुख्य() -> रिक्त\nमुद्रय(समम्(न), समम्(लघु))।\nमान विकार्य य = ०।\nप्रत्येक इ मध्ये ०..न\nयदि अं\nय = य + न * इ।\nइति\nइति\nमुद्रय(य)।\nइति\n";
+    let program = Parser::new(Lexer::new(source).tokenize().unwrap()).parse_program().unwrap();
+    let c_code = generate_c_source(&program).unwrap();
+    let main = c_code.rsplit("SnkValue snk_main_entry()").next().unwrap();
+    assert!(main.contains("snk_mul_int(3LL, "), "{}", main);
+    // Without its sign, the smallest number is too large for C.
+    assert!(main.contains("(-9223372036854775807LL - 1)"), "{}", main);
+    assert!(c_code.contains(&format!("static int64_t {}(int64_t ", mangle_ident("समम्"))), "{}", c_code);
+    assert!(!main.contains("snk_mul(") && !main.contains("snk_to_bool("), "{}", main);
+    assert_prints(source, &["३-९२२३३७२०३६८५४७७५८०८", "९"]);
+}
+
+#[test]
+fn a_constant_named_like_the_receiver_is_not_the_receiver() {
+    let source = "स्थिर स्व = ५।\nसंरचना पेटी\nम: पूर्ण६४।\nइति\nक्रिया मूल्यम्(प: ऋण पेटी) -> पूर्ण६४\nप्रति प.म।\nइति\n\
+                  विधान पेटी\nक्रिया द(स्व) -> पूर्ण६४\nप्रति मूल्यम्(ऋण स्व)।\nइति\nइति\n\
+                  क्रिया मुख्य() -> रिक्त\nमुद्रय(पेटी(म: ७).द(), स्व)।\nइति\n";
+    assert_prints(source, &["७५"]);
 }

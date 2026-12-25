@@ -8,6 +8,7 @@ description = "Native backend for Sankode: generates C and invokes a C compiler"
 
 [dependencies]
 sankode-core = { path = "../sankode-core" }
+sankode-eval = { path = "../sankode-eval" }
 thiserror.workspace = true
 colored.workspace = true
 
@@ -15,4 +16,3 @@ colored.workspace = true
 sankode-lexer = { path = "../sankode-lexer" }
 sankode-parser = { path = "../sankode-parser" }
 sankode-semantics = { path = "../sankode-semantics" }
-sankode-eval = { path = "../sankode-eval" }

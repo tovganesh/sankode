@@ -1,7 +1,8 @@
 use crate::types::Type;
 use sankode_core::{
-    BinaryOp, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem, UnaryOp,
+    BinaryOp, ConstantDecl, Expr, ExprKind, FunctionDecl, Program, Repeated, Span, Statement, TopLevelItem, UnaryOp,
 };
+use sankode_eval::{constant_values, ConstantError, Value};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -37,6 +38,8 @@ pub enum TypeError {
     MissingReturn { name: String, expected: String, span: Span },
     #[error("सीमातिक्रमः (Literal out of range): '{value}' '{ty}' प्रकारे न माति (does not fit) at {span}")]
     LiteralOutOfRange { value: String, ty: String, span: Span },
+    #[error("{0}")]
+    Constant(#[from] ConstantError),
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +145,26 @@ fn integer_literal(expr: &Expr) -> Option<i128> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Checks that an integer fits in the integer type `ty`.
+fn require_in_range(value: i128, ty: &Type, span: Span) -> Result<(), TypeError> {
+    match ty.integer_range() {
+        Some((low, high)) if value < low || value > high => {
+            let digits: String = value
+                .unsigned_abs()
+                .to_string()
+                .bytes()
+                .map(|b| char::from_u32('०' as u32 + u32::from(b - b'0')).unwrap())
+                .collect();
+            Err(TypeError::LiteralOutOfRange {
+                value: if value < 0 { format!("-{}", digits) } else { digits },
+                ty: ty.to_string(),
+                span,
+            })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -500,6 +523,8 @@ impl TypeChecker {
             }
         }
 
+        self.check_constants(program)?;
+
         // Pass 3: check function bodies, impl methods, and top-level statements
         for item in &program.items {
             match item {
@@ -509,13 +534,56 @@ impl TypeChecker {
                         self.check_method(&imp.target, method)?;
                     }
                 }
-                TopLevelItem::Struct(_) => {}
+                TopLevelItem::Struct(_) | TopLevelItem::Constant(_) => {}
                 TopLevelItem::Statement(stmt) => self.check_statement(stmt)?,
                 TopLevelItem::Comment(_) => {}
             }
         }
 
         Ok(())
+    }
+
+    /// Gives every constant its type. All of them can be used from the start.
+    fn check_constants(&mut self, program: &Program) -> Result<(), TypeError> {
+        let values: HashMap<String, Value> = constant_values(program)?.into_iter().collect();
+        let constants = || {
+            program.items.iter().filter_map(|item| match item {
+                TopLevelItem::Constant(constant) => Some(constant),
+                _ => None,
+            })
+        };
+        for constant in constants() {
+            let ty = self.constant_type(constant, &values[&constant.name])?;
+            self.define_var(constant.name.clone(), ty, false, constant.span);
+        }
+        // The calculation skips what तथा and अथवा do not need. Its types must fit too.
+        for constant in constants() {
+            self.check_expr(&constant.value)?;
+        }
+        Ok(())
+    }
+
+    fn constant_type(&self, constant: &ConstantDecl, value: &Value) -> Result<Type, TypeError> {
+        let found = match value {
+            Value::Integer(_) => Type::Purna64,
+            Value::Float(_) => Type::Ansha64,
+            Value::String(_) => Type::Sutra,
+            Value::Bool(_) => Type::Dvaidha,
+            _ => unreachable!("constants are plain values and texts"),
+        };
+        let Some(ann) = &constant.type_ann else { return Ok(found) };
+        let expected = Type::from_annotation(ann);
+        let span = constant.value.span;
+        match value {
+            Value::Integer(value) if expected.integer_range().is_some() => {
+                require_in_range((*value).into(), &expected, span)?;
+            }
+            _ if expected == found => {}
+            _ => {
+                return Err(TypeError::Mismatch { expected: expected.to_string(), found: found.to_string(), span });
+            }
+        }
+        Ok(expected)
     }
 
     fn check_method(&mut self, target: &str, method: &FunctionDecl) -> Result<(), TypeError> {
@@ -637,20 +705,8 @@ impl TypeChecker {
     /// Checks `expr` where a value of type `expected` is needed. An integer
     /// literal takes the expected integer type if its value fits.
     fn check_expr_as(&mut self, expr: &Expr, expected: &Type) -> Result<Type, TypeError> {
-        if let (Some(value), Some((low, high))) = (integer_literal(expr), expected.integer_range()) {
-            if value < low || value > high {
-                let digits: String = value
-                    .unsigned_abs()
-                    .to_string()
-                    .bytes()
-                    .map(|b| char::from_u32('०' as u32 + u32::from(b - b'0')).unwrap())
-                    .collect();
-                return Err(TypeError::LiteralOutOfRange {
-                    value: if value < 0 { format!("-{}", digits) } else { digits },
-                    ty: expected.to_string(),
-                    span: expr.span,
-                });
-            }
+        if let (Some(value), Some(_)) = (integer_literal(expr), expected.integer_range()) {
+            require_in_range(value, expected, expr.span)?;
             return Ok(expected.clone());
         }
         if let (ExprKind::ArrayLiteral(elements), Type::Soochi(element)) = (&expr.kind, expected) {

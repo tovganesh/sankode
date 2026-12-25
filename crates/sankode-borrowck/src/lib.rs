@@ -8,6 +8,7 @@
 //! - A list or structure has one owner, so none can be moved out of another
 //!   value or from behind a reference. Strings never change and are copied.
 //! - A प्रत्येक borrows its list until it ends.
+//! - A constant is never used up, and lasts as long as the program.
 //! - A value read from a सूची of unnamed element type has no known type. Such
 //!   values are not followed.
 
@@ -644,7 +645,8 @@ impl<'a> Checker<'a> {
         match &expr.kind {
             ExprKind::Identifier(name) => {
                 let var = self.find(name);
-                let owned = var.is_none_or(|var| self.variables[var].owned);
+                // A name without a variable is a constant, which nothing owns or ends.
+                let owned = var.is_some_and(|var| self.variables[var].owned);
                 Ok(Place { var, behind_reference: is_reference || !owned, loans: Loans::new() })
             }
             ExprKind::FieldAccess { target, .. } => {
