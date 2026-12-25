@@ -108,6 +108,8 @@ pub struct Kinds {
     /// By field name alone, since the structure is not always known.
     fields: HashMap<String, Kind>,
     struct_fields: HashMap<String, Vec<String>>,
+    /// In the order they are declared.
+    pub enums: Vec<EnumDecl>,
     changed: bool,
 }
 
@@ -125,6 +127,7 @@ impl Kinds {
             methods: HashMap::new(),
             fields: HashMap::new(),
             struct_fields: HashMap::new(),
+            enums: Vec::new(),
             changed: false,
         };
         let mut code: Vec<(usize, &[Statement])> = Vec::new();
@@ -132,6 +135,15 @@ impl Kinds {
             match item {
                 TopLevelItem::Struct(st) => {
                     kinds.struct_fields.insert(st.name.clone(), st.fields.iter().map(|f| f.name.clone()).collect());
+                }
+                TopLevelItem::Enum(declared) => {
+                    for choice in &declared.choices {
+                        for field in &choice.fields {
+                            let key = value_key(&declared.name, &choice.name, &field.name);
+                            kinds.fields.insert(key, Kind::Never);
+                        }
+                    }
+                    kinds.enums.push(declared.clone());
                 }
                 TopLevelItem::Function(func) => {
                     let body = kinds.add_body(func, None);
@@ -210,6 +222,11 @@ impl Kinds {
 
     pub fn field(&self, name: &str) -> Kind {
         self.fields.get(name).copied().unwrap_or(Kind::Any)
+    }
+
+    /// The enums that the value of a परीक्ष्य with these branches can belong to.
+    pub fn matched_enums(&self, branches: &[Branch]) -> Vec<EnumDecl> {
+        self.enums.iter().filter(|declared| declared.fits(branches)).cloned().collect()
     }
 
     fn add_body(&mut self, func: &FunctionDecl, parent: Option<String>) -> usize {
@@ -299,6 +316,23 @@ impl Kinds {
                     self.widen_variable(body, name, kind);
                     self.visit_statements(body, inner);
                 }
+                Statement::Match { value, branches, otherwise, .. } => {
+                    self.visit(body, value);
+                    let enums = self.matched_enums(branches);
+                    for branch in branches {
+                        for declared in &enums {
+                            let fields = declared.choice(&branch.choice).map_or(&[][..], |choice| &choice.fields);
+                            for (name, field) in branch.names.iter().zip(fields) {
+                                let kind = self.field(&value_key(&declared.name, &branch.choice, &field.name));
+                                self.widen_variable(body, name, kind);
+                            }
+                        }
+                        self.visit_statements(body, &branch.body);
+                    }
+                    if let Some(otherwise) = otherwise {
+                        self.visit_statements(body, otherwise);
+                    }
+                }
                 Statement::Break { .. } | Statement::Continue { .. } => {}
                 Statement::Return { value, .. } => {
                     let kind = value.as_ref().map_or(Kind::Any, |value| self.visit(body, value));
@@ -386,6 +420,13 @@ impl Kinds {
                 }
                 Kind::Any
             }
+            ExprKind::Choice { enum_name, choice, fields } => {
+                for (field, value) in fields {
+                    let kind = self.visit(body, value);
+                    self.widen_field(&value_key(enum_name, choice, field), kind);
+                }
+                Kind::Any
+            }
             ExprKind::ArrayLiteral(items) => {
                 for item in items {
                     self.visit(body, item);
@@ -401,12 +442,20 @@ impl Kinds {
     }
 }
 
+/// Where `fields` has the kind of a value of a choice. No field has a dot in its name.
+fn value_key(enum_name: &str, choice: &str, field: &str) -> String {
+    format!("{}.{}.{}", enum_name, choice, field)
+}
+
 /// Whether running these statements always ends in a `प्रति`.
 fn always_returns(body: &[Statement]) -> bool {
     match body.last() {
         Some(Statement::Return { .. }) => true,
         Some(Statement::If { then_branch, else_branch: Some(else_branch), .. }) => {
             always_returns(then_branch) && always_returns(else_branch)
+        }
+        Some(Statement::Match { branches, otherwise, .. }) => {
+            branches.iter().all(|branch| always_returns(&branch.body)) && otherwise.as_ref().map_or(true, |body| always_returns(body))
         }
         _ => false,
     }

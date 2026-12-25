@@ -8,11 +8,12 @@
 //! - A list or structure has one owner, so none can be moved out of another
 //!   value or from behind a reference. Strings never change and are copied.
 //! - A प्रत्येक borrows its list until it ends.
+//! - A परीक्ष्य lends the values that a branch names until that branch ends.
 //! - A constant is never used up, and lasts as long as the program.
 //! - A value read from a सूची of unnamed element type has no known type. Such
 //!   values are not followed.
 
-use sankode_core::{BinaryOp, Expr, ExprKind, FunctionDecl, Repeated, Span, Statement, TopLevelItem};
+use sankode_core::{BinaryOp, Branch, Expr, ExprKind, FunctionDecl, Repeated, Span, Statement, TopLevelItem};
 use sankode_semantics::{FuncSignature, Type, TypedProgram};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
@@ -232,7 +233,7 @@ impl<'a> Checker<'a> {
         self.scopes = vec![Vec::new()];
         for item in &program.program.items {
             if let TopLevelItem::Statement(Statement::VarDecl { name, type_ann, init, .. }) = item {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), Type::from_annotation);
+                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
                 self.define(name, ty, false);
             }
         }
@@ -266,7 +267,7 @@ impl<'a> Checker<'a> {
         for (i, param) in func.params.iter().enumerate() {
             let ty = signature
                 .and_then(|s| s.params.get(i).cloned())
-                .unwrap_or_else(|| Type::from_annotation(&param.type_ann));
+                .unwrap_or_else(|| self.program.annotated_type(&param.type_ann));
             self.define(&param.name, ty, param.name != "स्व");
         }
         self.scopes.push(Vec::new());
@@ -405,7 +406,7 @@ impl<'a> Checker<'a> {
         let program = self.program;
         match stmt {
             Statement::VarDecl { name, type_ann, init, .. } => {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), Type::from_annotation);
+                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
                 let loans = self.take_as(init, &ty, false)?;
                 let var = self.define(name, ty, true);
                 self.state.held.insert(var, loans);
@@ -469,6 +470,9 @@ impl<'a> Checker<'a> {
                     checker.check_statements(body)
                 })
             })?,
+            Statement::Match { value, branches, otherwise, .. } => {
+                self.in_scope(|checker| checker.check_match(value, branches, otherwise.as_deref()))?;
+            }
             Statement::Break { .. } | Statement::Continue { .. } => {
                 let Some(outer_scopes) = self.loops.last().map(|around| around.outer_scopes) else { return Ok(()) };
                 let ended = self.scopes[outer_scopes..].concat();
@@ -530,14 +534,58 @@ impl<'a> Checker<'a> {
         self.state.held.insert(borrower, loans.clone());
 
         let item_loans = match without_reference(ty) {
-            // Copied out of the list, and so independent of it.
-            Type::Soochi(inner) if matches!(**inner, Type::Reference(_)) => {
-                loans.iter().flat_map(|loan| self.held_by(loan.var)).collect()
-            }
-            _ if item.is_reference() => loans,
+            Type::Soochi(inner) => self.loans_of_part(inner, &loans),
             _ => Loans::new(),
         };
         Ok((item, item_loans))
+    }
+
+    /// The references in what `ty.lent()` gives of a part of type `ty`, where
+    /// `loans` leads to the whole.
+    fn loans_of_part(&self, ty: &Type, loans: &Loans) -> Loans {
+        match ty {
+            // Copied out of the whole, and so independent of it.
+            Type::Reference(_) => loans.iter().flat_map(|loan| self.held_by(loan.var)).collect(),
+            _ if ty.lent().is_reference() => loans.clone(),
+            _ => Loans::new(),
+        }
+    }
+
+    fn check_match(&mut self, value: &Expr, branches: &[Branch], otherwise: Option<&[Statement]>) -> Check {
+        let program = self.program;
+        let enum_name = program.type_of(value).declared_name().unwrap_or_default();
+        let fields = |branch: &Branch| program.choice_fields(enum_name, &branch.choice);
+        let is_lent = |branch: &Branch| branch.names.iter().zip(fields(branch)).any(|(_, (_, ty))| ty.lent().is_reference());
+        let loans = if branches.iter().any(is_lent) {
+            self.borrow(value, false, value.span)?
+        } else {
+            self.look_at(value)?;
+            Loans::new()
+        };
+        self.temporaries.clear();
+
+        // Exactly one branch runs, because the type checker found one for every choice.
+        let before = self.state.clone();
+        let mut after = State::unreachable();
+        for branch in branches {
+            self.state = before.clone();
+            self.in_scope(|checker| {
+                for (name, (_, ty)) in branch.names.iter().zip(fields(branch)) {
+                    let held = checker.loans_of_part(ty, &loans);
+                    let var = checker.define(name, ty.lent(), true);
+                    checker.state.held.insert(var, held);
+                }
+                checker.check_statements(&branch.body)
+            })?;
+            after = after.join(std::mem::take(&mut self.state));
+        }
+        if let Some(otherwise) = otherwise {
+            self.state = before;
+            self.check_block(otherwise)?;
+            after = after.join(std::mem::take(&mut self.state));
+        }
+        self.state = after;
+        Ok(())
     }
 
     fn check_return(&mut self, value: Option<&Expr>, span: Span) -> Check {
@@ -805,17 +853,24 @@ impl<'a> Checker<'a> {
             ExprKind::StructInit { name, fields } => self.take_all(
                 fields.iter().map(|(field, value)| (value, program.field(name, field).cloned().unwrap_or(Type::Unknown))),
             ),
+            ExprKind::Choice { enum_name, choice, fields } => {
+                let declared = program.choice_fields(enum_name, choice);
+                self.take_all(fields.iter().map(|(field, value)| {
+                    let ty = declared.iter().find(|(name, _)| name == field).map(|(_, ty)| ty.clone());
+                    (value, ty.unwrap_or(Type::Unknown))
+                }))
+            }
             ExprKind::Call { callee, args } => match program.function(callee) {
                 Some(signature) => self.call((None, callee.clone()), None, args, signature, expr.span),
                 None => self.call_builtin(callee, args, expr.span),
             },
             ExprKind::MethodCall { target, method, args } => {
-                let Type::Struct(structure) = without_reference(program.type_of(target)) else {
+                let Some(structure) = program.type_of(target).declared_name() else {
                     return Ok(Loans::new());
                 };
                 match program.method(structure, method) {
                     Some(signature) => {
-                        self.call((Some(structure.clone()), method.clone()), Some(target), args, signature, expr.span)
+                        self.call((Some(structure.to_string()), method.clone()), Some(target), args, signature, expr.span)
                     }
                     None => Ok(Loans::new()),
                 }

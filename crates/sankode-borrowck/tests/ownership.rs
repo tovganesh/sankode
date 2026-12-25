@@ -478,3 +478,86 @@ fn a_variable_that_hides_a_constant_is_followed() {
     let source = "स्थिर ना = \"अ\"।\nक्रिया मुख्य() -> रिक्त\nमान ना = \"ख\"।\nमान क = ना।\nमुद्रय(ना)।\nइति\n";
     assert_eq!(check(source), rejected("UseAfterMove", "ना"));
 }
+
+// --- विकल्प --------------------------------------------------------------------
+
+const ENUMS: &str = "विकल्प दिक्\nउत्तरा।\nदक्षिणा।\nइति\nविकल्प वस्तु\nसूचिका(सू: सूची[पूर्ण६४])।\nनाम(ना: सूत्र)।\nशून्यम्।\nइति\n\
+                     क्रिया भक्षय(व: वस्तु) -> रिक्त\nइति\nक्रिया गृहाण(सू: सूची[पूर्ण६४]) -> रिक्त\nइति\nक्रिया गच्छ(द: दिक्) -> रिक्त\nइति\n";
+
+fn check_enums(main: &str) -> Result<(), (String, String)> {
+    check(&format!("{}क्रिया मुख्य() -> रिक्त\n{}\nइति\n", ENUMS, main))
+}
+
+#[test]
+fn a_choice_with_values_is_moved_and_one_without_is_copied() {
+    assert_eq!(check_enums("मान व = वस्तु.शून्यम्।\nभक्षय(व)।\nभक्षय(व)।"), rejected("UseAfterMove", "व"));
+    assert_eq!(check_enums("मान द = दिक्.उत्तरा।\nगच्छ(द)।\nगच्छ(द)।\nमान स = [द]।\nगच्छ(स[०])।\nगच्छ(स[०])।"), Ok(()));
+    assert_eq!(check_enums("मान सू = [१]।\nमान व = वस्तु.सूचिका(सू: सू)।\nमुद्रय(सू)।"), rejected("UseAfterMove", "सू"));
+}
+
+#[test]
+fn values_are_lent_to_a_branch() {
+    let branch = |body: &str| {
+        check_enums(&format!("मान विकार्य व = वस्तु.सूचिका(सू: [१])।\nपरीक्ष्य व\nयदा सूचिका(सू)\n{}\nअन्यथा\nइति\nभक्षय(व)।", body))
+    };
+    assert_eq!(branch("मुद्रय(सू)।"), Ok(()));
+    assert_eq!(branch("मुद्रय(सू)।\nभक्षय(व)।"), rejected("MoveWhileBorrowed", "व"));
+    assert_eq!(branch("व = वस्तु.शून्यम्।\nमुद्रय(सू)।"), rejected("MutateWhileBorrowed", "व"));
+}
+
+#[test]
+fn a_branch_without_borrowed_values_can_change_the_variable() {
+    assert_eq!(
+        check_enums("मान विकार्य व = वस्तु.नाम(ना: \"अ\")।\nपरीक्ष्य व\nयदा नाम(ना)\nव = वस्तु.शून्यम्।\nमुद्रय(ना)।\nयदा सूचिका\nव = वस्तु.शून्यम्।\nअन्यथा\nभक्षय(व)।\nव = वस्तु.शून्यम्।\nइति\nभक्षय(व)।"),
+        Ok(())
+    );
+}
+
+#[test]
+fn what_any_branch_moves_is_gone_afterwards() {
+    let with = |first: &str, second: &str| {
+        check_enums(&format!("मान सू = [१]।\nपरीक्ष्य दिक्.उत्तरा\nयदा उत्तरा\n{}\nयदा दक्षिणा\n{}\nइति\nमुद्रय(सू)।", first, second))
+    };
+    assert_eq!(with("गृहाण(सू)।", ""), rejected("UseAfterMove", "सू"));
+    assert_eq!(with("", "गृहाण(सू)।"), rejected("UseAfterMove", "सू"));
+    assert_eq!(with("गृहाण(सू)।\nप्रति।", ""), Ok(()));
+    assert_eq!(check_enums("मान सू = [१]।\nपरीक्ष्य दिक्.उत्तरा\nयदा उत्तरा\nगृहाण(सू)।\nयदा दक्षिणा\nगृहाण(सू)।\nइति"), Ok(()));
+}
+
+#[test]
+fn every_branch_starts_from_the_state_before_the_match() {
+    let with = |first: &str| {
+        check_enums(&format!("मान सू = [१]।\n{}परीक्ष्य दिक्.उत्तरा\nयदा उत्तरा\nयदा दक्षिणा\nमुद्रय(सू)।\nइति", first))
+    };
+    assert_eq!(with(""), Ok(()));
+    assert_eq!(with("गृहाण(सू)।\n"), rejected("UseAfterMove", "सू"));
+}
+
+#[test]
+fn a_match_that_lends_nothing_only_looks_at_its_value() {
+    let with = |branch: &str| {
+        check_enums(&format!("मान विकार्य व = वस्तु.शून्यम्।\nमान र = चलऋण व।\nपरीक्ष्य व\nयदा {}\nअन्यथा\nइति\nमुद्रय(र)।", branch))
+    };
+    assert_eq!(with("नाम(ना)"), Ok(()));
+    assert_eq!(with("सूचिका(सू)"), rejected("BorrowWhileMutablyBorrowed", "व"));
+}
+
+#[test]
+fn a_lent_value_cannot_outlive_what_it_came_from() {
+    let source = |value: &str| {
+        format!("मान सू = [१]।\nमान व = वस्तु.सूचिका(सू: [२])।\nमान विकार्य र = ऋण सू।\nपरीक्ष्य {}\nयदा सूचिका(क)\nर = क।\nअन्यथा\nइति\nमुद्रय(र)।", value)
+    };
+    assert_eq!(check_enums(&source("व")), Ok(()));
+    assert!(check_enums(&source("वस्तु.सूचिका(सू: [३])")).unwrap_err().0 == "DoesNotLiveLongEnough");
+    let returned = format!("{}क्रिया फ(व: वस्तु) -> ऋण सूची[पूर्ण६४]\nपरीक्ष्य व\nयदा सूचिका(क)\nप्रति क।\nअन्यथा\nयावत् सत्यम्\nइति\nइति\nइति\n", ENUMS);
+    assert_eq!(check(&returned), rejected("ReturnsLocalReference", "व"));
+}
+
+#[test]
+fn a_reference_inside_a_choice_is_followed() {
+    let source = "विकल्प सम्भवः\nअस्ति(र: ऋण सूची[पूर्ण६४])।\nनास्ति।\nइति\nक्रिया मुख्य() -> रिक्त\nमान विकार्य सू = [१]।\nमान स = सम्भवः.अस्ति(र: ऋण सू)।\nसू = [२]।\nमुद्रय(स)।\nइति\n";
+    assert_eq!(check(source), rejected("MutateWhileBorrowed", "सू"));
+    let source = "विकल्प सम्भवः\nअस्ति(र: ऋण सूची[पूर्ण६४])।\nनास्ति।\nइति\nक्रिया मुख्य() -> रिक्त\nमान विकार्य सू = [१]।\nमान ख = [२]।\nमान विकार्य क = ऋण ख।\n\
+                  परीक्ष्य सम्भवः.अस्ति(र: ऋण सू)\nयदा अस्ति(र)\nक = र।\nयदा नास्ति\nइति\nसू = [२]।\nमुद्रय(क)।\nइति\n";
+    assert_eq!(check(source), rejected("MutateWhileBorrowed", "सू"));
+}

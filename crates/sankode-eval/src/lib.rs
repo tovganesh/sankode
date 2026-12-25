@@ -3,7 +3,7 @@ mod constants;
 pub use constants::{constant_values, ConstantError};
 
 use sankode_core::{
-    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, ConstantDecl, Expr, ExprKind, FunctionDecl, Program,
+    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, ConstantDecl, EnumDecl, Expr, ExprKind, FunctionDecl, Program,
     Repeated, Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::cell::RefCell;
@@ -48,32 +48,86 @@ pub enum Value {
         fields: Rc<RefCell<HashMap<String, Value>>>,
     },
     List(Rc<RefCell<Vec<Value>>>),
+    Choice(Rc<Choice>),
     Unit,
+}
+
+/// A choice of an enum with its values, which never change.
+#[derive(Debug, PartialEq)]
+pub struct Choice {
+    pub enum_name: String,
+    pub name: String,
+    /// In the order they are declared.
+    pub values: Vec<(String, Value)>,
+}
+
+impl Drop for Choice {
+    /// An enum can contain itself, and so form a chain of any length.
+    fn drop(&mut self) {
+        let values = std::mem::take(&mut self.values);
+        if !values.is_empty() {
+            with_enough_stack(|| drop(values));
+        }
+    }
+}
+
+/// Runs one step of a recursion through nested values.
+fn with_enough_stack<T>(step: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(128 * 1024, STACK_GROWTH, step)
 }
 
 impl Value {
     pub fn display_devanagari(&self) -> String {
+        let mut text = String::new();
+        self.write_to(&mut text);
+        text
+    }
+
+    /// Writes into one text, so that deeply nested values are not copied at every level.
+    fn write_to(&self, text: &mut String) {
         match self {
-            Value::Integer(n) => format_i64_devanagari(*n),
-            Value::Float(f) => format_f64_devanagari(*f),
-            Value::String(s) => s.clone(),
-            Value::Bool(true) => "सत्यम्".to_string(),
-            Value::Bool(false) => "मिथ्या".to_string(),
+            Value::Integer(n) => text.push_str(&format_i64_devanagari(*n)),
+            Value::Float(f) => text.push_str(&format_f64_devanagari(*f)),
+            Value::String(s) => text.push_str(s),
+            Value::Bool(b) => text.push_str(if *b { "सत्यम्" } else { "मिथ्या" }),
             Value::Struct { name, fields } => {
                 let fields = fields.borrow();
                 let mut sorted: Vec<_> = fields.iter().collect();
-                sorted.sort_by_key(|(k, _)| k.as_str());
-                let parts: Vec<String> =
-                    sorted.iter().map(|(k, v)| format!("{}: {}", k, v.display_devanagari())).collect();
-                format!("{}({})", name, parts.join(", "))
+                sorted.sort_by_key(|(name, _)| name.as_str());
+                write_fields(name, sorted.into_iter(), text);
             }
             Value::List(list) => {
-                let parts: Vec<String> = list.borrow().iter().map(|v| v.display_devanagari()).collect();
-                format!("[{}]", parts.join(", "))
+                text.push('[');
+                for (i, item) in list.borrow().iter().enumerate() {
+                    if i > 0 {
+                        text.push_str(", ");
+                    }
+                    item.write_to(text);
+                }
+                text.push(']');
             }
-            Value::Unit => "रिक्त".to_string(),
+            Value::Choice(choice) if choice.values.is_empty() => text.push_str(&choice.name),
+            Value::Choice(choice) => with_enough_stack(|| {
+                write_fields(&choice.name, choice.values.iter().map(|(name, value)| (name, value)), text);
+            }),
+            Value::Unit => text.push_str("रिक्त"),
         }
     }
+}
+
+/// Writes name(field: value, ...).
+fn write_fields<'v>(name: &str, fields: impl Iterator<Item = (&'v String, &'v Value)>, text: &mut String) {
+    text.push_str(name);
+    text.push('(');
+    for (i, (field, value)) in fields.enumerate() {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(field);
+        text.push_str(": ");
+        value.write_to(text);
+    }
+    text.push(')');
 }
 
 pub struct Env {
@@ -164,6 +218,7 @@ pub struct Interpreter {
     pub functions: HashMap<String, FunctionDecl>,
     pub methods: HashMap<(String, String), FunctionDecl>,
     pub structs: HashMap<String, StructDecl>,
+    pub enums: HashMap<String, EnumDecl>,
     pub global_env: Rc<RefCell<Env>>,
     /// Constants that were loaded but have no value yet.
     pub constants: Vec<ConstantDecl>,
@@ -182,6 +237,7 @@ impl Interpreter {
             functions: HashMap::new(),
             methods: HashMap::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
             global_env: Rc::new(RefCell::new(Env::new())),
             constants: Vec::new(),
             constant_values: HashMap::new(),
@@ -202,6 +258,9 @@ impl Interpreter {
                 }
                 TopLevelItem::Struct(s) => {
                     self.structs.insert(s.name.clone(), s.clone());
+                }
+                TopLevelItem::Enum(declared) => {
+                    self.enums.insert(declared.name.clone(), declared.clone());
                 }
                 TopLevelItem::Impl(imp) => {
                     for method in &imp.methods {
@@ -454,6 +513,27 @@ impl Interpreter {
                     }
                 }
                 Ok(Flow::None)
+            }
+            Statement::Match { value, branches, otherwise, .. } => {
+                let Value::Choice(choice) = self.eval_expr(value, env.clone())? else {
+                    return Err(RuntimeError::TypeMismatch("विकल्प-मानम् अपेक्षितम् (Expected a choice)".to_string()));
+                };
+                let fits = self.enums.get(&choice.enum_name).is_some_and(|declared| declared.fits(branches));
+                let branch = branches.iter().find(|branch| branch.choice == choice.name);
+                match (fits, branch, otherwise) {
+                    (true, Some(branch), _) => {
+                        let mut block_env = Env::with_parent(env);
+                        for (name, (_, value)) in branch.names.iter().zip(&choice.values) {
+                            block_env.define(name.clone(), value.clone(), false);
+                        }
+                        self.execute_in(&branch.body, Rc::new(RefCell::new(block_env)))
+                    }
+                    (true, None, Some(otherwise)) => self.execute_block(otherwise, &env),
+                    _ => Err(RuntimeError::TypeMismatch(format!(
+                        "'{}' इत्यस्मै शाखा न युज्यते (No branch fits the value)",
+                        choice.name
+                    ))),
+                }
             }
             Statement::Break { .. } => Ok(Flow::Break),
             Statement::Continue { .. } => Ok(Flow::Continue),
@@ -850,6 +930,7 @@ impl Interpreter {
                 let target_val = self.eval_expr(target, env.clone())?;
                 let struct_name = match &target_val {
                     Value::Struct { name, .. } => name.clone(),
+                    Value::Choice(choice) => choice.enum_name.clone(),
                     _ => {
                         return Err(RuntimeError::TypeMismatch(
                             "विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)".to_string(),
@@ -928,6 +1009,28 @@ impl Interpreter {
                     name: name.clone(),
                     fields: Rc::new(RefCell::new(field_values)),
                 })
+            }
+            ExprKind::Choice { enum_name, choice, fields } => {
+                let mut given = Vec::new();
+                for (name, value) in fields {
+                    given.push((name, self.eval_expr(value, env.clone())?));
+                }
+                let declared = self.enums.get(enum_name).and_then(|declared| declared.choice(choice)).ok_or_else(|| {
+                    RuntimeError::TypeMismatch(format!("अज्ञातः विकल्पः (Unknown choice) '{}.{}'", enum_name, choice))
+                })?;
+                let mut values = Vec::new();
+                for field in &declared.fields {
+                    if let Some(i) = given.iter().position(|(name, _)| **name == field.name) {
+                        values.push((field.name.clone(), given.swap_remove(i).1));
+                    }
+                }
+                if values.len() != declared.fields.len() || !given.is_empty() {
+                    return Err(RuntimeError::TypeMismatch(format!(
+                        "'{}.{}' इत्यस्य मानानि न युज्यन्ते (Wrong values for the choice)",
+                        enum_name, choice
+                    )));
+                }
+                Ok(Value::Choice(Rc::new(Choice { enum_name: enum_name.clone(), name: choice.clone(), values })))
             }
         }
     }
@@ -1017,6 +1120,15 @@ impl Interpreter {
                 BinaryOp::NotEqual => Ok(Value::Bool(a != b)),
                 _ => Err(RuntimeError::TypeMismatch("अमान्या क्रिया".to_string())),
             },
+            (Value::Choice(a), Value::Choice(b))
+                if a.enum_name == b.enum_name && self.enums.get(&a.enum_name).is_some_and(EnumDecl::is_plain) =>
+            {
+                match op {
+                    BinaryOp::Equal => Ok(Value::Bool(a.name == b.name)),
+                    BinaryOp::NotEqual => Ok(Value::Bool(a.name != b.name)),
+                    _ => Err(RuntimeError::TypeMismatch("अमान्या क्रिया".to_string())),
+                }
+            }
             _ => Err(RuntimeError::TypeMismatch("अमान्या क्रिया".to_string())),
         }
     }

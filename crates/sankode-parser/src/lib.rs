@@ -1,5 +1,5 @@
 use sankode_core::{
-    BinaryOp, ConstantDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
+    BinaryOp, Branch, ChoiceDecl, ConstantDecl, EnumDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
     StructDecl, Token, TokenKind, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::collections::HashSet;
@@ -25,11 +25,18 @@ pub enum ParseError {
     ConstantInside(Span),
     #[error("स्थिरस्य नाम '{name}' पुनः न प्रयोज्यम् (The name of a constant cannot be declared again) at {span}")]
     ConstantNameTaken { name: String, span: Span },
+    #[error("विकल्पस्य नाम '{name}' अन्यस्मै न प्रयोज्यम् (The name of an enum cannot be given to anything else) at {span}")]
+    EnumNameTaken { name: String, span: Span },
+    #[error("'{name}' इति नाम द्विः प्रयुक्तम् (The name is used twice) at {span}")]
+    NamedTwice { name: String, span: Span },
 }
 
 /// Stands between the variable of a प्रत्येक and what it goes through. It has a
 /// meaning only there, and can be a name anywhere else.
 const AMONG: &str = "मध्ये";
+
+/// Starts a branch of a परीक्ष्य when a name follows. It can be a name itself.
+const WHEN: &str = "यदा";
 
 /// How tightly operators bind, loosest first. All group from the left.
 const OR: u8 = 1;
@@ -59,6 +66,14 @@ fn binary_operator(token: &TokenKind) -> Option<(BinaryOp, u8)> {
     })
 }
 
+/// Rejects a name that is already among `earlier` ones.
+fn require_new<'n>(name: &String, mut earlier: impl Iterator<Item = &'n String>, span: Span) -> Result<(), ParseError> {
+    if earlier.any(|other| other == name) {
+        return Err(ParseError::NamedTwice { name: name.clone(), span });
+    }
+    Ok(())
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
@@ -66,6 +81,8 @@ pub struct Parser {
     pub max_recursion_depth: usize,
     /// How many loops the current statement is in.
     loop_depth: usize,
+    /// The names of all enums, also those that are declared further on.
+    enums: HashSet<String>,
 }
 
 impl Parser {
@@ -76,7 +93,14 @@ impl Parser {
             recursion_depth: 0,
             max_recursion_depth: 256,
             loop_depth: 0,
+            enums: HashSet::new(),
         }
+    }
+
+    /// Adds enums that were declared earlier in a session.
+    pub fn with_enums(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.enums.extend(names);
+        self
     }
 
     fn current(&self) -> &Token {
@@ -121,6 +145,12 @@ impl Parser {
         let mut items = Vec::new();
         let mut constants = HashSet::new();
         let mut variables = HashSet::new();
+        let mut declared_enums = HashSet::new();
+        for pair in self.tokens.windows(2) {
+            if let (TokenKind::Vikalpa, TokenKind::Identifier(name)) = (&pair[0].kind, &pair[1].kind) {
+                self.enums.insert(name.clone());
+            }
+        }
 
         while !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
@@ -131,6 +161,13 @@ impl Parser {
                 TokenKind::Samracana => {
                     let s = self.parse_struct()?;
                     items.push(TopLevelItem::Struct(s));
+                }
+                TokenKind::Vikalpa => {
+                    let declared = self.parse_enum()?;
+                    if !declared_enums.insert(declared.name.clone()) {
+                        return Err(ParseError::EnumNameTaken { name: declared.name, span: declared.span });
+                    }
+                    items.push(TopLevelItem::Enum(declared));
                 }
                 TokenKind::Vidhana => {
                     let imp = self.parse_impl()?;
@@ -166,7 +203,7 @@ impl Parser {
     /// Reads स्थिर x [: T] = expr।
     fn parse_constant(&mut self) -> Result<ConstantDecl, ParseError> {
         let start = self.consume(TokenKind::Sthira, "स्थिर")?.span;
-        let name = self.parse_name("स्थिर-नाम (Constant name)")?;
+        let name = self.parse_new_name("स्थिर-नाम (Constant name)")?;
         let (type_ann, value, end) = self.parse_type_and_value()?;
         Ok(ConstantDecl { name, type_ann, value, span: start.merge(end) })
     }
@@ -187,21 +224,7 @@ impl Parser {
 
     fn parse_struct(&mut self) -> Result<StructDecl, ParseError> {
         let sam_tok = self.consume(TokenKind::Samracana, "संरचना")?;
-        let name = match self.peek_kind() {
-            TokenKind::Identifier(id) => {
-                let id = id.clone();
-                self.advance();
-                id
-            }
-            _ => {
-                let cur = self.current();
-                return Err(ParseError::UnexpectedToken {
-                    expected: "संरचना-नाम (Struct name)".to_string(),
-                    found: cur.kind.clone(),
-                    span: cur.span,
-                });
-            }
-        };
+        let name = self.parse_new_name("संरचना-नाम (Struct name)")?;
 
         let mut fields = Vec::new();
         while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
@@ -239,6 +262,44 @@ impl Parser {
             fields,
             span: sam_tok.span.merge(end_tok.span),
         })
+    }
+
+    /// Reads विकल्प name, one or more choices, and इति.
+    fn parse_enum(&mut self) -> Result<EnumDecl, ParseError> {
+        let start = self.consume(TokenKind::Vikalpa, "विकल्प")?.span;
+        let name = self.parse_name("विकल्प-नाम (Enum name)")?;
+        let mut choices: Vec<ChoiceDecl> = Vec::new();
+        while choices.is_empty() || !self.check(&TokenKind::Iti) {
+            let span = self.current().span;
+            let name = self.parse_name("विकल्पः (Choice)")?;
+            require_new(&name, choices.iter().map(|choice| &choice.name), span)?;
+            let fields = if self.check(&TokenKind::LParen) { self.parse_choice_fields()? } else { Vec::new() };
+            if self.check(&TokenKind::Danda) {
+                self.advance();
+            }
+            choices.push(ChoiceDecl { name, fields, span });
+        }
+        let end = self.consume(TokenKind::Iti, "इति")?.span;
+        Ok(EnumDecl { name, choices, span: start.merge(end) })
+    }
+
+    /// Reads (field: Type, ...) with at least one field.
+    fn parse_choice_fields(&mut self) -> Result<Vec<FieldDecl>, ParseError> {
+        let mut fields: Vec<FieldDecl> = Vec::new();
+        self.consume(TokenKind::LParen, "(")?;
+        loop {
+            let span = self.current().span;
+            let name = self.parse_name("क्षेत्र-नाम (Field name)")?;
+            require_new(&name, fields.iter().map(|field| &field.name), span)?;
+            self.consume(TokenKind::Colon, ":")?;
+            fields.push(FieldDecl { name, type_ann: self.parse_type_annotation()?, span });
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.consume(TokenKind::RParen, ")")?;
+        Ok(fields)
     }
 
     fn parse_impl(&mut self) -> Result<ImplBlock, ParseError> {
@@ -346,6 +407,7 @@ impl Parser {
                     (p_name, type_ann)
                 };
 
+                self.require_not_enum(&p_name, p_span)?;
                 params.push(Param {
                     name: p_name,
                     type_ann,
@@ -435,6 +497,115 @@ impl Parser {
         }
     }
 
+    /// Reads the name of something new, which cannot be the name of an enum.
+    fn parse_new_name(&mut self, expected: &str) -> Result<String, ParseError> {
+        let span = self.current().span;
+        let name = self.parse_name(expected)?;
+        self.require_not_enum(&name, span)?;
+        Ok(name)
+    }
+
+    fn require_not_enum(&self, name: &str, span: Span) -> Result<(), ParseError> {
+        if self.enums.contains(name) {
+            return Err(ParseError::EnumNameTaken { name: name.to_string(), span });
+        }
+        Ok(())
+    }
+
+    /// Whether a यदा with the name of a choice comes next.
+    fn at_branch(&self) -> bool {
+        let next = self.tokens.get(self.cursor + 1).map(|token| &token.kind);
+        matches!(self.peek_kind(), TokenKind::Identifier(word) if word == WHEN)
+            && matches!(next, Some(TokenKind::Identifier(_)))
+    }
+
+    /// Reads परीक्ष्य value, one or more branches, perhaps an अन्यथा, and इति.
+    fn parse_match(&mut self) -> Result<Statement, ParseError> {
+        let start = self.consume(TokenKind::Pariksya, "परीक्ष्य")?.span;
+        let value = self.parse_expression()?;
+        let mut branches: Vec<Branch> = Vec::new();
+        while self.at_branch() {
+            let start = self.advance().span;
+            let span = start.merge(self.current().span);
+            let choice = self.parse_name("विकल्पः (Choice)")?;
+            require_new(&choice, branches.iter().map(|branch| &branch.choice), span)?;
+            let names = if self.check(&TokenKind::LParen) { self.parse_branch_names()? } else { Vec::new() };
+            let mut body = Vec::new();
+            while !self.at_branch() && !matches!(self.peek_kind(), TokenKind::Anyatha | TokenKind::Iti | TokenKind::Eof) {
+                body.push(self.parse_statement()?);
+            }
+            branches.push(Branch { choice, names, body, span });
+        }
+        if branches.is_empty() {
+            let cur = self.current();
+            return Err(ParseError::UnexpectedToken {
+                expected: WHEN.to_string(),
+                found: cur.kind.clone(),
+                span: cur.span,
+            });
+        }
+        let mut otherwise = None;
+        if self.check(&TokenKind::Anyatha) {
+            self.advance();
+            let mut body = Vec::new();
+            while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
+                body.push(self.parse_statement()?);
+            }
+            otherwise = Some(body);
+        }
+        let end = self.consume(TokenKind::Iti, "इति")?.span;
+        Ok(Statement::Match { value, branches, otherwise, span: start.merge(end) })
+    }
+
+    /// Reads (name, ...) with at least one name.
+    fn parse_branch_names(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut names = Vec::new();
+        self.consume(TokenKind::LParen, "(")?;
+        loop {
+            let span = self.current().span;
+            let name = self.parse_new_name("चर-नाम (Variable name)")?;
+            require_new(&name, names.iter(), span)?;
+            names.push(name);
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.consume(TokenKind::RParen, ")")?;
+        Ok(names)
+    }
+
+    /// Reads name: value, ... and the ) after them, whose place it returns too.
+    fn parse_named_values(&mut self) -> Result<(Vec<(String, Expr)>, Span), ParseError> {
+        let mut values: Vec<(String, Expr)> = Vec::new();
+        loop {
+            let span = self.current().span;
+            let name = self.parse_name("क्षेत्र-नाम (Field name)")?;
+            require_new(&name, values.iter().map(|(name, _)| name), span)?;
+            self.consume(TokenKind::Colon, ":")?;
+            values.push((name, self.parse_expression()?));
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        let end = self.consume(TokenKind::RParen, ")")?.span;
+        Ok((values, end))
+    }
+
+    /// Reads .choice or .choice(field: value, ...) after the name of an enum.
+    fn parse_choice(&mut self, enum_name: String, start: Span) -> Result<Expr, ParseError> {
+        self.consume(TokenKind::Dot, ".")?;
+        let mut end = self.current().span;
+        let choice = self.parse_name("विकल्पः (Choice)")?;
+        let mut fields = Vec::new();
+        if self.check(&TokenKind::LParen) {
+            self.advance();
+            (fields, end) = self.parse_named_values()?;
+        }
+        Ok(Expr { kind: ExprKind::Choice { enum_name, choice, fields }, span: start.merge(end) })
+    }
+
     /// Reads the statements of a loop, and returns them with the place of its इति.
     fn parse_loop_body(&mut self) -> Result<(Vec<Statement>, Span), ParseError> {
         let mut body = Vec::new();
@@ -459,7 +630,7 @@ impl Parser {
                     is_mut = true;
                 }
 
-                let name = self.parse_name("चर-नाम (Variable name)")?;
+                let name = self.parse_new_name("चर-नाम (Variable name)")?;
                 let (type_ann, init, end) = self.parse_type_and_value()?;
                 Ok(Statement::VarDecl { name, is_mut, type_ann, init, span: cur.span.merge(end) })
             }
@@ -522,7 +693,7 @@ impl Parser {
             // प्रत्येक x मध्ये list ... इति or प्रत्येक x मध्ये start..end ... इति
             TokenKind::Pratyeka => {
                 self.advance();
-                let name = self.parse_name("चर-नाम (Variable name)")?;
+                let name = self.parse_new_name("चर-नाम (Variable name)")?;
                 if !matches!(self.peek_kind(), TokenKind::Identifier(word) if word == AMONG) {
                     return Err(ParseError::UnexpectedToken {
                         expected: AMONG.to_string(),
@@ -546,6 +717,8 @@ impl Parser {
                     span: cur.span.merge(end),
                 })
             }
+
+            TokenKind::Pariksya => self.parse_match(),
 
             // प्रति [expr]।
             TokenKind::Prati => {
@@ -823,6 +996,9 @@ impl Parser {
             }
             TokenKind::Identifier(id) => {
                 self.advance();
+                if self.enums.contains(&id) && self.check(&TokenKind::Dot) {
+                    return self.parse_choice(id, cur.span);
+                }
                 // Check if it's a function call or struct instantiation: id(...)
                 if self.check(&TokenKind::LParen) {
                     self.advance(); // consume '('
@@ -832,27 +1008,10 @@ impl Parser {
                         && matches!(self.peek_kind(), TokenKind::Identifier(_))
                         && self.tokens[self.cursor + 1].kind == TokenKind::Colon
                     {
-                        let mut fields = Vec::new();
-                        if !self.check(&TokenKind::RParen) {
-                            loop {
-                                let f_name = match self.advance().kind.clone() {
-                                    TokenKind::Identifier(f) => f,
-                                    _ => unreachable!(),
-                                };
-                                self.consume(TokenKind::Colon, ":")?;
-                                let f_val = self.parse_expression()?;
-                                fields.push((f_name, f_val));
-                                if self.check(&TokenKind::Comma) {
-                                    self.advance();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        let rparen = self.consume(TokenKind::RParen, ")")?;
+                        let (fields, end) = self.parse_named_values()?;
                         Ok(Expr {
                             kind: ExprKind::StructInit { name: id, fields },
-                            span: cur.span.merge(rparen.span),
+                            span: cur.span.merge(end),
                         })
                     } else {
                         let mut args = Vec::new();

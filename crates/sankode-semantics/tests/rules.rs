@@ -373,3 +373,101 @@ fn a_variable_may_hide_a_constant() {
                   क्रिया मुख्य() -> रिक्त\nयदि न > २\nमान विकार्य न = \"अ\"।\nन = फ(न)।\nइति\nमान क: पूर्ण६४ = न।\nइति\n";
     assert_eq!(check(source), Ok(()));
 }
+
+// --- विकल्प --------------------------------------------------------------------
+
+const SHAPE: &str = "विकल्प आकृतिः\nवृत्तम्(त्रि: अंश६४)।\nआयतः(दी: अंश६४, वि: अंश६४)।\nनाम्नी(ना: सूत्र, सू: सूची[पूर्ण६४])।\nबिन्दुः।\nइति\n\
+                     विकल्प दिक्\nउत्तरा।\nदक्षिणा।\nइति\n";
+
+fn check_shape(main: &str) -> Result<(), TypeError> {
+    check(&format!("{}क्रिया मुख्य() -> रिक्त\n{}\nइति\n", SHAPE, main))
+}
+
+#[test]
+fn a_choice_has_the_type_of_its_enum() {
+    assert_eq!(check_shape("मान अ: आकृतिः = आकृतिः.बिन्दुः।\nमान आ: सूची[आकृतिः] = [आकृतिः.वृत्तम्(त्रि: १.०), अ]।"), Ok(()));
+    assert_mismatch(check_shape("मान अ: आकृतिः = दिक्.उत्तरा।"));
+    assert_mismatch(check_shape("मान अ: पूर्ण६४ = दिक्.उत्तरा।"));
+}
+
+#[test]
+fn a_choice_needs_exactly_its_values() {
+    assert!(matches!(check_shape("मान अ = आकृतिः.रेखा।"), Err(TypeError::UndefinedChoice { choice, .. }) if choice == "रेखा"));
+    assert!(matches!(check_shape("मान अ = आकृतिः.वृत्तम्।"), Err(TypeError::MissingStructField { field, .. }) if field == "त्रि"));
+    assert!(matches!(check_shape("मान अ = आकृतिः.आयतः(दी: १.०)।"), Err(TypeError::MissingStructField { field, .. }) if field == "वि"));
+    assert!(matches!(check_shape("मान अ = आकृतिः.वृत्तम्(क: १.०)।"), Err(TypeError::UndefinedField { field, .. }) if field == "क"));
+    assert_mismatch(check_shape("मान अ = आकृतिः.वृत्तम्(त्रि: \"अ\")।"));
+}
+
+#[test]
+fn every_choice_needs_a_branch() {
+    let all = "परीक्ष्य दिक्.उत्तरा\nयदा दक्षिणा\nयदा उत्तरा\nइति";
+    assert_eq!(check_shape(all), Ok(()));
+    assert_eq!(check_shape("परीक्ष्य आकृतिः.बिन्दुः\nयदा वृत्तम्\nअन्यथा\nइति"), Ok(()));
+    match check_shape("परीक्ष्य आकृतिः.बिन्दुः\nयदा वृत्तम्\nयदा नाम्नी\nइति") {
+        Err(TypeError::MissingBranch { missing, .. }) => assert_eq!(missing, "आयतः, बिन्दुः"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn branches_belong_to_the_enum() {
+    assert!(matches!(check_shape("परीक्ष्य दिक्.उत्तरा\nयदा बिन्दुः\nअन्यथा\nइति"), Err(TypeError::UndefinedChoice { .. })));
+    for wrong in ["५", "\"अ\"", "[दिक्.उत्तरा]"] {
+        assert_mismatch(check_shape(&format!("परीक्ष्य {}\nयदा उत्तरा\nअन्यथा\nइति", wrong)));
+    }
+    assert_mismatch(check_shape("मान स: सूची = [१]।\nपरीक्ष्य स[०]\nयदा उत्तरा\nअन्यथा\nइति"));
+    assert!(matches!(
+        check_shape("परीक्ष्य आकृतिः.बिन्दुः\nयदा आयतः(क)\nअन्यथा\nइति"),
+        Err(TypeError::ArgCountMismatch { expected: 2, found: 1, .. })
+    ));
+}
+
+#[test]
+fn names_in_a_branch_have_the_types_of_the_values() {
+    let branch = |body: &str| {
+        check_shape(&format!("मान अ = आकृतिः.बिन्दुः।\nपरीक्ष्य ऋण अ\nयदा वृत्तम्(त्रि)\nमान क: अंश६४ = त्रि।\nयदा नाम्नी(ना, सू)\n{}\nअन्यथा\nइति", body))
+    };
+    assert_eq!(branch("मान क: सूत्र = ना।\nमान ख: ऋण सूची[पूर्ण६४] = सू।\nमान ग: पूर्ण६४ = सू[०]।"), Ok(()));
+    assert_mismatch(branch("मान ख: सूची[पूर्ण६४] = सू।"));
+    assert_immutable(branch("ना = \"क\"।"), "ना");
+    assert_immutable(branch("सूची_संयोजय(सू, १)।"), "सू");
+    assert!(matches!(check_shape("परीक्ष्य आकृतिः.बिन्दुः\nयदा वृत्तम्(त्रि)\nअन्यथा\nमुद्रय(त्रि)।\nइति"), Err(TypeError::UndefinedVar { .. })));
+}
+
+#[test]
+fn choices_without_values_can_be_compared_and_copied() {
+    assert_eq!(check_shape("मान द = दिक्.उत्तरा।\nमान र = ऋण द।\nमान स: दिक् = र।\nमुद्रय(द == स, र != दिक्.दक्षिणा)।"), Ok(()));
+    assert_eq!(check_shape("प्रत्येक द मध्ये [दिक्.उत्तरा]\nमान स: सूची[दिक्] = [द]।\nइति"), Ok(()));
+    assert_mismatch(check_shape("मुद्रय(आकृतिः.बिन्दुः == आकृतिः.बिन्दुः)।"));
+    assert_mismatch(check_shape("मुद्रय(दिक्.उत्तरा == आकृतिः.बिन्दुः)।"));
+    assert_mismatch(check_shape("मुद्रय(दिक्.उत्तरा < दिक्.दक्षिणा)।"));
+    assert_mismatch(check_shape("मान अ = आकृतिः.बिन्दुः।\nमान र = ऋण अ।\nमान स: आकृतिः = र।"));
+}
+
+#[test]
+fn references_in_a_choice_are_not_lost_in_an_untyped_list() {
+    let source = |ty: &str| {
+        format!("विकल्प सम्भवः\nअस्ति(र: ऋण सूत्र)।\nनास्ति।\nइति\nक्रिया मुख्य() -> रिक्त\nमान क = \"अ\"।\nमान स: {} = [सम्भवः.अस्ति(र: ऋण क)]।\nइति\n", ty)
+    };
+    assert_eq!(check(&source("सूची[सम्भवः]")), Ok(()));
+    assert_mismatch(check(&source("सूची")));
+}
+
+#[test]
+fn a_match_can_return_from_every_branch() {
+    let with = |body: &str| check(&format!("{}क्रिया फ(द: दिक्) -> पूर्ण६४\n{}\nइति\n", SHAPE, body));
+    assert_eq!(with("परीक्ष्य द\nयदा उत्तरा\nप्रति १।\nयदा दक्षिणा\nप्रति २।\nइति"), Ok(()));
+    assert_eq!(with("परीक्ष्य द\nयदा उत्तरा\nप्रति १।\nअन्यथा\nप्रति २।\nइति"), Ok(()));
+    assert_missing_return(with("परीक्ष्य द\nयदा उत्तरा\nप्रति १।\nयदा दक्षिणा\nइति"), "फ");
+    assert_missing_return(with("परीक्ष्य द\nयदा उत्तरा\nप्रति १।\nअन्यथा\nइति"), "फ");
+    assert_missing_return(with("यावत् सत्यम्\nपरीक्ष्य द\nयदा उत्तरा\nभङ्ग।\nअन्यथा\nइति\nइति"), "फ");
+}
+
+#[test]
+fn an_enum_can_have_methods_and_contain_itself() {
+    let source = "विकल्प वृक्षः\nपत्रम्(म: पूर्ण६४)।\nशाखा(वा: वृक्षः, द: वृक्षः)।\nइति\nविधान वृक्षः\nक्रिया योगः(ऋण स्व) -> पूर्ण६४\nपरीक्ष्य स्व\nयदा पत्रम्(म)\nप्रति म।\n\
+                  यदा शाखा(वा, द)\nप्रति वा.योगः() + द.योगः()।\nइति\nइति\nइति\n\
+                  मान वृ = वृक्षः.शाखा(वा: वृक्षः.पत्रम्(म: १), द: वृक्षः.पत्रम्(म: २))।\nमान क: पूर्ण६४ = वृ.योगः()।";
+    assert_eq!(check(source), Ok(()));
+}
