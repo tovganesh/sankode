@@ -53,6 +53,8 @@ pub enum TypeError {
     MethodTwice { target: String, method: String, span: Span },
     #[error("'{target}' ऋणं धारयति, अतः गुणः न शक्यते (A type that contains references cannot have a trait) at {span}")]
     TraitWithReferences { target: String, span: Span },
+    #[error("प्रकारभेदः (Type mismatch): अङ्गप्रकारः लेखनीयः, यथा 'सूची[{element}]' (A list holds such values only if it names their type) at {span}")]
+    UnnamedElements { element: String, span: Span },
     #[error("{0}")]
     Constant(#[from] ConstantError),
 }
@@ -127,7 +129,7 @@ pub struct TypeChecker {
 }
 
 /// Whether a value of type `ty` can contain a reference. A सूची of unnamed type
-/// never does, because the type checker keeps references out of it.
+/// never does, because it holds only plain values and strings.
 fn holds_references(ty: &Type, structs: &HashMap<String, StructInfo>, enums: &Enums) -> bool {
     fn visit<'a>(
         ty: &'a Type,
@@ -200,6 +202,38 @@ impl TypedProgram<'_> {
 
     pub fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
         annotated_type(ann, &self.enums, &self.traits)
+    }
+
+    /// The type of a variable declared with this annotation and first value.
+    pub fn variable_type(&self, ann: Option<&TypeAnnotation>, init: &Expr) -> Type {
+        let init = self.type_of(init);
+        ann.map_or_else(|| init.clone(), |ann| named_elements(self.annotated_type(ann), init))
+    }
+}
+
+/// The type of a variable declared as `declared`. If that is a सूची of unnamed
+/// element type, its first value may name it.
+fn named_elements(declared: Type, init: &Type) -> Type {
+    match (&declared, init) {
+        (Type::SoochiAny, Type::Soochi(element)) if !element.is_plain() && !element.is_reference() => init.clone(),
+        _ => declared,
+    }
+}
+
+/// The error for a value of type `found` where one of type `expected` is needed.
+fn mismatch(expected: &Type, found: &Type, span: Span) -> TypeError {
+    let unnamed = |list: &Type, other: &Type| match (list, other) {
+        (Type::SoochiAny, Type::Soochi(element)) if !element.is_plain() && !element.is_reference() => Some(element.to_string()),
+        _ => None,
+    };
+    let element = match (expected, found) {
+        (Type::Unknown, found) if !found.is_plain() && !found.is_reference() => Some(found.to_string()),
+        (Type::MutReference(a), Type::MutReference(b)) => unnamed(a, b).or_else(|| unnamed(b, a)),
+        (a, b) => unnamed(a, b),
+    };
+    match element {
+        Some(element) => TypeError::UnnamedElements { element, span },
+        None => TypeError::Mismatch { expected: expected.to_string(), found: found.to_string(), span },
     }
 }
 
@@ -554,16 +588,21 @@ impl TypeChecker {
             return true;
         }
         match (expected, actual) {
-            (Type::Unknown, other) => !holds_references(other, &self.structs, &self.enums),
+            (Type::Unknown, other) => other.is_plain(),
             // Whether this value may be changed is not known.
             (Type::MutReference(_), Type::Unknown) => false,
             (_, Type::Unknown) => true,
-            (Type::SoochiAny, Type::Soochi(element)) => !holds_references(element, &self.structs, &self.enums),
+            (Type::SoochiAny, Type::Soochi(element)) => element.is_plain(),
             (Type::Soochi(_), Type::SoochiAny) => true,
+            // e.g. सूची[सूची] where सूची[सूची[पूर्ण६४]] is expected
+            (Type::Soochi(a), Type::Soochi(b)) if a.is_list() && b.is_list() => self.accepts(a, b),
             // e.g. चलऋण सूची[पूर्ण६४] where चलऋण सूची is expected
             (Type::Reference(a), Type::Reference(b)) => self.accepts(a, b),
-            // A value written through the reference must fit in the smaller type.
-            (Type::MutReference(a), Type::MutReference(b)) => self.accepts(a, b) && !widens(a, b),
+            // What is written through the reference must also fit in the type lent.
+            (Type::MutReference(a), Type::MutReference(b)) => match (a.as_ref(), b.as_ref()) {
+                (Type::SoochiAny, Type::Soochi(element)) | (Type::Soochi(element), Type::SoochiAny) => element.is_plain(),
+                (a, b) => a == b || *b == Type::Unknown || self.has_trait(b, a),
+            },
             // The value is borrowed for this use.
             (Type::Reference(a), b) => a.as_ref() == b || self.has_trait(b, a),
             // Only plain values and strings are copied out of a reference.
@@ -940,6 +979,14 @@ impl TypeChecker {
             self.types.insert(expr, expected.clone());
             return Ok(expected.clone());
         }
+        if let (ExprKind::Call { callee, args }, Type::Soochi(element)) = (&expr.kind, expected) {
+            if callee == "सूची_सृज" && args.len() == 2 && !holds_references(element, &self.structs, &self.enums) {
+                self.expect_type(&args[0], &Type::Purna64)?;
+                self.expect_type(&args[1], element)?;
+                self.types.insert(expr, expected.clone());
+                return Ok(expected.clone());
+            }
+        }
         self.check_expr(expr)
     }
 
@@ -947,11 +994,7 @@ impl TypeChecker {
     fn expect_type(&mut self, expr: &Expr, expected: &Type) -> Result<Type, TypeError> {
         let found = self.check_expr_as(expr, expected)?;
         if !self.accepts(expected, &found) {
-            return Err(TypeError::Mismatch {
-                expected: expected.to_string(),
-                found: found.to_string(),
-                span: expr.span,
-            });
+            return Err(mismatch(expected, &found, expr.span));
         }
         Ok(found)
     }
@@ -990,8 +1033,12 @@ impl TypeChecker {
             } => {
                 let final_ty = if let Some(ann) = type_ann {
                     let expected_ty = self.declared_type(ann, *span)?;
-                    self.expect_type(init, &expected_ty)?;
-                    expected_ty
+                    let found = self.check_expr_as(init, &expected_ty)?;
+                    let known = named_elements(expected_ty, &found);
+                    if !self.accepts(&known, &found) {
+                        return Err(mismatch(&known, &found, init.span));
+                    }
+                    known
                 } else {
                     self.check_expr(init)?
                 };
@@ -1161,11 +1208,7 @@ impl TypeChecker {
                 };
 
                 if !self.accepts(&self.current_return_type, &val_ty) {
-                    return Err(TypeError::Mismatch {
-                        expected: self.current_return_type.to_string(),
-                        found: val_ty.to_string(),
-                        span: *span,
-                    });
+                    return Err(mismatch(&self.current_return_type, &val_ty, *span));
                 }
 
                 Ok(())
@@ -1279,11 +1322,7 @@ impl TypeChecker {
                     for el in &elements[1..] {
                         let el_ty = self.check_expr(el)?;
                         if !self.accepts(&first_ty, &el_ty) {
-                            return Err(TypeError::Mismatch {
-                                expected: first_ty.to_string(),
-                                found: el_ty.to_string(),
-                                span: el.span,
-                            });
+                            return Err(mismatch(&first_ty, &el_ty, el.span));
                         }
                     }
                     Ok(Type::Soochi(Box::new(first_ty)))
@@ -1435,6 +1474,7 @@ impl TypeChecker {
                     });
                 }
 
+                let mut first_item = None;
                 if callee == "सूची_संयोजय" {
                     self.require_mutable(&args[0])?;
                     let element = match referent(self.check_expr(&args[0])?) {
@@ -1443,7 +1483,11 @@ impl TypeChecker {
                     };
                     self.expect_type(&args[1], &element)?;
                 } else if callee == "सूची_सृज" {
-                    self.expect_type(&args[1], &Type::Unknown)?;
+                    let item = self.check_expr(&args[1])?;
+                    if holds_references(&item, &self.structs, &self.enums) {
+                        return Err(mismatch(&Type::Unknown, &item, args[1].span));
+                    }
+                    first_item = Some(item);
                 }
 
                 let is_builtin = self.builtins.contains(callee);
@@ -1459,15 +1503,14 @@ impl TypeChecker {
                         self.accepts(param_ty, &arg_ty)
                     };
                     if !accepted {
-                        return Err(TypeError::Mismatch {
-                            expected: param_ty.to_string(),
-                            found: arg_ty.to_string(),
-                            span: arg_expr.span,
-                        });
+                        return Err(mismatch(param_ty, &arg_ty, arg_expr.span));
                     }
                 }
 
-                Ok(sig.return_type)
+                Ok(match first_item {
+                    Some(item) if !item.is_plain() => Type::Soochi(Box::new(item)),
+                    _ => sig.return_type,
+                })
             }
             ExprKind::FieldAccess { target, field } => {
                 let target_ty = self.check_expr(target)?;
@@ -1560,11 +1603,7 @@ impl TypeChecker {
                 for (param_ty, arg_expr) in sig.params[1..].iter().zip(args.iter()) {
                     let arg_ty = self.check_expr_as(arg_expr, param_ty)?;
                     if !self.accepts(param_ty, &arg_ty) {
-                        return Err(TypeError::Mismatch {
-                            expected: param_ty.to_string(),
-                            found: arg_ty.to_string(),
-                            span: arg_expr.span,
-                        });
+                        return Err(mismatch(param_ty, &arg_ty, arg_expr.span));
                     }
                 }
 

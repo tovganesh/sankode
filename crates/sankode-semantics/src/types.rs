@@ -135,6 +135,16 @@ impl Type {
         }
     }
 
+    /// Whether this is a number, a boolean, a choice without values or a string.
+    /// Only these can be in a list whose element type is not named.
+    pub fn is_plain(&self) -> bool {
+        (self.is_copy() && !self.is_reference()) || matches!(self, Type::Sutra | Type::Unknown)
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Type::Soochi(_) | Type::SoochiAny)
+    }
+
     pub fn is_reference(&self) -> bool {
         matches!(self, Type::Reference(_) | Type::MutReference(_))
     }

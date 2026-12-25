@@ -209,7 +209,7 @@ fn borrowing_a_reference_gives_the_same_kind_of_reference() {
 
 #[test]
 fn an_untyped_element_is_not_a_mutable_reference() {
-    let source = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nइति\nक्रिया मुख्य() -> रिक्त\nमान ग: सूची = [[१]]।\nपूरय(ग[०])।\nइति\n";
+    let source = "क्रिया पूरय(स: चलऋण सूची) -> रिक्त\nइति\nक्रिया मुख्य() -> रिक्त\nमान ग: सूची = [१]।\nपूरय(ग[०])।\nइति\n";
     assert_mismatch(check(source));
 }
 
@@ -446,12 +446,15 @@ fn choices_without_values_can_be_compared_and_copied() {
 }
 
 #[test]
-fn references_in_a_choice_are_not_lost_in_an_untyped_list() {
+fn references_in_a_choice_are_not_lost_in_a_list_of_unnamed_type() {
     let source = |ty: &str| {
         format!("विकल्प सम्भवः\nअस्ति(र: ऋण सूत्र)।\nनास्ति।\nइति\nक्रिया मुख्य() -> रिक्त\nमान क = \"अ\"।\nमान स: {} = [सम्भवः.अस्ति(र: ऋण क)]।\nइति\n", ty)
     };
+    // The value names the type of the list, so what it borrows is followed.
     assert_eq!(check(&source("सूची[सम्भवः]")), Ok(()));
-    assert_mismatch(check(&source("सूची")));
+    assert_eq!(check(&source("सूची")), Ok(()));
+    let lost = source("सूची[सम्भवः]").replace("इति\nक्रिया मुख्य", "इति\nक्रिया सर्वम्(स: सूची)\nइति\nक्रिया मुख्य").replace(")]।\nइति", ")]।\nसर्वम्(स)।\nइति");
+    assert!(matches!(check(&lost), Err(TypeError::UnnamedElements { .. })), "{:?}", check(&lost));
 }
 
 #[test]
@@ -720,4 +723,54 @@ fn a_list_or_reference_does_not_change_the_size_of_its_numbers() {
     let with = |body: &str| check(&format!("क्रिया अ(क: चलऋण सूची[पूर्ण६४])\nक[०] = ३००।\nइति\nक्रिया आ(क: चलऋण पूर्ण६४)\nइति\nक्रिया मुख्य()\n{}\nइति\n", body));
     assert_mismatch(with("मान विकार्य ख: सूची[अपू८] = [१]।\nअ(चलऋण ख)।"));
     assert_mismatch(with("मान विकार्य ख: अपू८ = १।\nआ(चलऋण ख)।"));
+}
+
+// --- Lists of unnamed element type ---------------------------------------------
+
+fn check_lists(statements: &str) -> Result<(), TypeError> {
+    check(&format!(
+        "संरचना पेटी\nक: पूर्ण६४।\nइति\nसंरचना कोशः\nस: सूची।\nइति\nविकल्प फलम्\nअस्ति(क: पूर्ण६४)।\nनास्ति।\nइति\nविकल्प दिक्\nउत्तरा।\nइति\n\
+         क्रिया सर्वम्(स: सूची)\nइति\nक्रिया विकुरु(स: चलऋण सूची)\nइति\nक्रिया नामितम्(स: चलऋण सूची[सूची[पूर्ण६४]])\nइति\n\
+         क्रिया मुख्य()\n{}\nइति\n",
+        statements
+    ))
+}
+
+#[test]
+fn a_list_of_unnamed_type_holds_only_plain_values_and_strings() {
+    let start = "मान विकार्य मि: सूची = [१]।\n";
+    for ok in ["सूची_संयोजय(मि, \"अ\")।", "मि[०] = १.५।", "सूची_संयोजय(मि, सत्यम्)।", "सूची_संयोजय(मि, दिक्.उत्तरा)।", "सूची_संयोजय(मि, मि[०])।", "सर्वम्([१])।"] {
+        assert_eq!(check_lists(&format!("{}{}", start, ok)), Ok(()), "{}", ok);
+    }
+    for wrong in [
+        "सूची_संयोजय(मि, [१])।",
+        "मि[०] = [१]।",
+        "सूची_संयोजय(मि, पेटी(क: १))।",
+        "सूची_संयोजय(मि, फलम्.नास्ति)।",
+        "मि = [[१]]।",
+        "सर्वम्([[१]])।",
+        "मान को = कोशः(स: [पेटी(क: १)])।",
+        "मान विकार्य द: सूची[सूची[पूर्ण६४]] = []।\nविकुरु(चलऋण द)।",
+        "नामितम्(चलऋण मि)।",
+    ] {
+        let result = check_lists(&format!("{}{}", start, wrong));
+        assert!(matches!(result, Err(TypeError::UnnamedElements { .. })), "{} {:?}", wrong, result);
+    }
+}
+
+#[test]
+fn the_element_type_is_found_where_it_can_be() {
+    // Each can then be used as a list of that type.
+    for made in [
+        "मान विकार्य स: सूची = [[१]]।",
+        "मान विकार्य स = सूची_सृज(२, [१])।",
+        "मान विकार्य स: सूची = सूची_सृज(२, [१])।",
+        "मान विकार्य स: सूची[सूची[पूर्ण६४]] = सूची_सृज(२, [])।",
+        "मान विकार्य स: सूची[सूची[पूर्ण६४]] = सूची_सृज(२, सूची_सृज(२, ०))।",
+    ] {
+        assert_eq!(check_lists(&format!("{}\nसूची_संयोजय(स, [२])।\nनामितम्(चलऋण स)।\nमान क: पूर्ण६४ = स[०][०]।", made)), Ok(()), "{}", made);
+        assert_mismatch(check_lists(&format!("{}\nसूची_संयोजय(स, ५)।", made)));
+    }
+    // Numbers can still be mixed with strings.
+    assert_eq!(check_lists("मान विकार्य स = सूची_सृज(२, ०)।\nसूची_संयोजय(स, \"अ\")।"), Ok(()));
 }

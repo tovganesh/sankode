@@ -10,8 +10,8 @@
 //! - A प्रत्येक borrows its list until it ends.
 //! - A परीक्ष्य lends the values that a branch names until that branch ends.
 //! - A constant is never used up, and lasts as long as the program.
-//! - A value read from a सूची of unnamed element type has no known type. Such
-//!   values are not followed.
+//! - A value read from a सूची of unnamed element type is a plain value or a
+//!   string, and is copied. The type checker keeps everything else out.
 
 use sankode_core::{BinaryOp, Branch, Expr, ExprKind, FunctionDecl, Repeated, Span, Statement, TopLevelItem};
 use sankode_semantics::{FuncSignature, Type, TypedProgram};
@@ -233,7 +233,7 @@ impl<'a> Checker<'a> {
         self.scopes = vec![Vec::new()];
         for item in &program.program.items {
             if let TopLevelItem::Statement(Statement::VarDecl { name, type_ann, init, .. }) = item {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
+                let ty = program.variable_type(type_ann.as_ref(), init);
                 self.define(name, ty, false);
             }
         }
@@ -426,7 +426,7 @@ impl<'a> Checker<'a> {
         let program = self.program;
         match stmt {
             Statement::VarDecl { name, type_ann, init, .. } => {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
+                let ty = program.variable_type(type_ann.as_ref(), init);
                 let loans = self.take_as(init, &ty, false)?;
                 let var = self.define(name, ty, true);
                 self.state.held.insert(var, loans);

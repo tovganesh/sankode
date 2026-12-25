@@ -624,3 +624,17 @@ fn a_call_through_a_trait_does_what_any_type_with_it_does() {
 fn a_new_list_copies_its_first_value() {
     accepts("मान विकार्य अ = [१]।\nमान आ = सूची_सृज(२, अ)।\nसूची_संयोजय(अ, २)।\nमुद्रय(अ, आ)।");
 }
+
+#[test]
+fn lists_inside_other_lists_have_one_owner_however_they_are_made() {
+    for made in ["मान स: सूची = [[१]]।", "मान स = सूची_सृज(२, [१])।", "मान स: सूची = सूची_सृज(२, [१])।"] {
+        rejects(&format!("{}\nमान क = स[०]।", made), "MoveOutOfPart", "स");
+        accepts(&format!("{}\nमान क = ऋण स[०]।\nमुद्रय(क)।", made));
+    }
+}
+
+#[test]
+fn a_reference_in_a_list_whose_type_comes_from_its_value_is_followed() {
+    let source = "विकल्प सम्भवः\nअस्ति(र: ऋण सूची[पूर्ण६४])।\nनास्ति।\nइति\nक्रिया मुख्य() -> रिक्त\nमान विकार्य सू = [१]।\nमान स: सूची = [सम्भवः.अस्ति(र: ऋण सू)]।\nसू = [२]।\nमुद्रय(स)।\nइति\n";
+    assert_eq!(check(source), rejected("MutateWhileBorrowed", "सू"));
+}
