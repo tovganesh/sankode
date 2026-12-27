@@ -17,8 +17,8 @@
   UprightFont=*-Regular,BoldFont=*-Bold]{Shobhika}
 \newcommand{\dn}[1]{{\devfont #1}}
 \newcommand{\code}[1]{\texttt{#1}}
-% The commit used for the results; it contains the backend fixes.
-\newcommand{\sourcecommit}{4afc2d4}
+% The commit used for the results.
+\newcommand{\sourcecommit}{2b2744b}
 \DefineVerbatimEnvironment{sankodecode}{Verbatim}
   {formatcom=\devfont,fontsize=\small,frame=leftline,framesep=3mm,xleftmargin=4mm}
 
@@ -36,17 +36,17 @@ The development of Sankode (\dn{सङ्कोड}), an experimental, staticall
 programming language whose keywords, numerals and block structure are written in the
 Devanagari script, is presented. Statements are terminated by a danda (\dn{।}) and
 blocks are closed by the word \dn{इति}, thereby avoiding semicolons and curly braces.
-The toolchain, written in Rust, consists of a lexer, a parser, a type checker, a
-simplified ownership and borrow checker, a tree-walking interpreter, and a native
-backend that works by generating C. A scripting front end, a Roman to Devanagari
-phonetic input engine and a small browser based editor are also included. On three
-small workloads the native backend is 4 to 80 times faster than the interpreter; when
-compared to equivalent Python programs it ranges from about 9 times faster to about 1.6
-times slower. On the longer running programs it remains about 4 to 10 times slower than
-hand written C. The interpreter and the native backend are tested against each other
-using a common set of programs. The present implementation has a number of limitations:
-the ownership checker is not sound, the native backend does not reclaim memory, and the
-language is incomplete. These are documented here along with the cases that expose them.
+The toolchain, written in Rust, consists of a lexer, a parser, a type checker, an
+ownership and borrow checker, a tree-walking interpreter, and a native backend that
+works by generating C. A scripting front end, a Roman to Devanagari phonetic input engine
+and a small browser based editor are also included. The language has structures, enums
+with pattern matching, traits and modules. On three small workloads the native backend
+is 9 to 145 times faster than the interpreter, about 2.6 to 28 times faster than equivalent
+Python programs, and up to 2.3 times slower than hand written C. The interpreter and the
+native backend are tested against each other using a common set of programs, and the
+ownership checker is compared with a separate simulation on 12,000 random programs. It
+accepted none of the programs in which the simulation found an error, but rejected about
+12\% of the remaining ones. The present limitations are documented.
 The complete code is available under the MIT license
 (\url{https://github.com/tovganesh/sankode}).
 \end{abstract}
@@ -87,8 +87,10 @@ works and what does not.
 
 The ensuing Section describes the language. The implementation is described next,
 followed by a few illustrative examples, measurements, and a discussion of the current
-limitations. All of the results correspond to commit \code{\sourcecommit} (tag \code{arxiv-v1}) of the source
-repository.
+limitations. All of the results correspond to commit \code{\sourcecommit} (tag
+\code{arxiv-v2}) of the source repository. An earlier version of this report described the
+state at tag \code{arxiv-v1}, in which the ownership checker was not sound, native programs
+did not free memory, and six of the reserved words were not implemented.
 
 \section{The Sankode Language}
 
@@ -126,31 +128,31 @@ meaning.
 numbers are printed using the same digits.
 \item \textbf{Identifiers.} Identifiers are normalized to Unicode NFKC~\cite{uax15}, so
 that different encodings of the same visible text (for instance a letter with a nukta)
-refer to the same name.
+refer to the same name. The zero width joiner and non-joiner, which only control the shape
+of conjuncts, are ignored within names.
 \end{enumerate}
 
 \noindent
 Mathematical operators, parentheses, brackets, quotation marks and the arrow
 (\code{->}) are retained in their usual form. Table~\ref{tab:kw} lists the keywords.
-Note that six of the twenty reserved words are recognized by the lexer but are not
-handled by the parser as yet.
+Two more words, \dn{मध्ये} (\code{in}) and \dn{यदा} (which starts a branch of a match),
+have a special meaning only in their place, and can otherwise be used as names.
 
 \begin{table}[ht]
 \centering\small
-\caption{Keywords in Sankode with the nearest equivalents in Rust. The words in the last
-row are reserved but not implemented.}
+\caption{The 26 keywords in Sankode with the nearest equivalents in Rust.}
 \label{tab:kw}
 \begin{tabular}{ll@{\hspace{8mm}}ll@{\hspace{8mm}}ll}
 \toprule
 \dn{क्रिया} & \code{fn} & \dn{यदि} & \code{if} & \dn{ऋण} & \code{\&} \\
-\dn{मान} & \code{let} & \dn{अन्यथा} & \code{else} & \dn{चलऋण} & \code{\&mut} \\
-\dn{विकार्य} & \code{mut} & \dn{यावत्} & \code{while} & \dn{सत्यम्} & \code{true} \\
-\dn{संरचना} & \code{struct} & \dn{प्रति} & \code{return} & \dn{मिथ्या} & \code{false} \\
-\dn{विधान} & \code{impl} & \dn{इति} & end of block & & \\
-\midrule
-\multicolumn{6}{l}{\dn{स्थिर} (\code{const}), \dn{विकल्प} (\code{enum}),
-\dn{गुण} (\code{trait}), \dn{प्रत्येक} (\code{for}), \dn{भङ्ग} (\code{break}),
-\dn{अनुवृत्त} (\code{continue})} \\
+\dn{मान} & \code{let} & \dn{अन्यथायदि} & \code{else if} & \dn{चलऋण} & \code{\&mut} \\
+\dn{विकार्य} & \code{mut} & \dn{अन्यथा} & \code{else} & \dn{सत्यम्} & \code{true} \\
+\dn{स्थिर} & \code{const} & \dn{परीक्ष्य} & \code{match} & \dn{मिथ्या} & \code{false} \\
+\dn{संरचना} & \code{struct} & \dn{यावत्} & \code{while} & \dn{तथा} & \code{\&\&} \\
+\dn{विकल्प} & \code{enum} & \dn{प्रत्येक} & \code{for} & \dn{अथवा} & \code{||} \\
+\dn{गुण} & \code{trait} & \dn{भङ्ग} & \code{break} & \dn{नहि} & \code{!} \\
+\dn{विधान} & \code{impl} & \dn{अनुवृत्त} & \code{continue} & \dn{इति} & end of block \\
+\dn{आयात} & \code{mod} & \dn{प्रति} & \code{return} & & \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -158,14 +160,22 @@ row are reserved but not implemented.}
 \subsection{Types and ownership}
 
 The commonly used types are 64-bit integers (\dn{पूर्ण६४}), 64-bit floating point
-numbers (\dn{अंश६४}), booleans (\dn{द्वैध}), strings (\dn{सूत्र}), lists (\dn{सूची}) and
-user defined structures (\dn{संरचना}), to which methods can be attached using
-\dn{विधान}. The type of a local variable is inferred from its initial value. Bindings
-are immutable unless marked \dn{विकार्य}.
+numbers (\dn{अंश६४}), booleans (\dn{द्वैध}), strings (\dn{सूत्र}), lists (\dn{सूची}),
+user defined structures (\dn{संरचना}), and enums (\dn{विकल्प}) whose choices can carry
+values. Smaller integer types are also available; calculations on these are carried out in
+64 bits, and converting the result back is checked at run time. Methods are attached to a
+type using \dn{विधान}. A trait (\dn{गुण}) lists methods, some of which may have a default
+body, and its name can be used wherever a type is written. The numbers, strings and
+booleans can also be given methods and traits.
 
-Following Rust, scalar values are copied, while strings, lists and structures are
-moved when assigned or passed to a function. A value can be borrowed using \dn{ऋण}, or
-mutably borrowed using \dn{चलऋण}. For instance, the program
+The type of a local variable is inferred from its initial value. Bindings are immutable
+unless marked \dn{विकार्य}. Constants (\dn{स्थिर}) are evaluated once before the program
+starts. A program can be divided into modules, one for each file, which are loaded using
+\dn{आयात}.
+
+Following Rust, scalar values are copied, while strings, lists, structures and enums that
+carry values are moved when assigned or passed to a function. A value can be borrowed using
+\dn{ऋण}, or mutably borrowed using \dn{चलऋण}. For instance, the statements
 
 \begin{sankodecode}
 मान सूत्र१: सूत्र = "नमस्ते"।
@@ -174,23 +184,23 @@ mutably borrowed using \dn{चलऋण}. For instance, the program
 \end{sankodecode}
 
 \noindent
-is rejected at compile time, as \dn{सूत्र१} is used after its value has been moved to
+are rejected at compile time, as \dn{सूत्र१} is used after its value has been moved to
 \dn{सूत्र२}. Diagnostics are given in Sanskrit along with an English gloss.
 
 \section{Implementation}
 
-Sankode is implemented as a set of eleven Rust crates, comprising about 8,800 lines of
+Sankode is implemented as a set of twelve Rust crates, comprising about 17,400 lines of
 code including the tests. Figure~\ref{fig:arch} depicts the main components.
 
 \begin{figure}[ht]
 \centering
-\begin{tikzpicture}[font=\small,node distance=6mm and 7mm,
+\begin{tikzpicture}[font=\small,node distance=6mm and 5mm,
   box/.style={draw,rounded corners=1pt,align=center,minimum height=8mm,inner sep=2mm},
   >={Stealth[length=2mm]}]
 \node[box] (ime) {Phonetic\\input};
 \node[box,right=of ime] (lex) {Lexer};
 \node[box,right=of lex] (par) {Parser};
-\node[box,right=of par] (typ) {Type\\checker};
+\node[box,right=of par] (typ) {Module loader,\\type checker};
 \node[box,right=of typ] (own) {Ownership\\checker};
 \node[box,right=of own] (gen) {C generator\\and runtime};
 \node[box,right=of gen] (bin) {Native\\binary};
@@ -211,17 +221,18 @@ interpreter is the one taken by Sanskript, which skips the static checks.}
 
 \textbf{Front end.} The parser is a hand written recursive descent parser. As every
 block ends with \dn{इति}, no indentation tracking is needed. The type checker makes
-separate passes to collect structures and function signatures before checking function
-bodies, so that functions can be used before they are defined.
+separate passes to collect types and function signatures before checking function
+bodies, so that functions can be used before they are defined. Default methods of a trait
+are copied into each \dn{विधान} that does not define them.
 
-\textbf{Ownership checker.} The checker walks the syntax tree once, in program order,
-and keeps for each variable a record of whether it has been moved, the number of shared
-borrows, and whether it is mutably borrowed. A borrow made within an expression is
-released at the end of the statement, while a borrow bound to a variable is held until
-the end of the function. This is considerably simpler than the analysis in Rust, where
-borrows end at their last use~\cite{nll} and for which formal models
-exist~\cite{rustbelt,oxide}. The consequences of this simplification are discussed later
-in the text.
+\textbf{Ownership checker.} The checker follows each function along its control flow, using
+the types found by the type checker. For each variable it records whether the value has been
+moved, and which borrows a reference may hold. The states at the end of the branches of a
+conditional are joined, and the body of a loop is repeated until nothing new is found. A
+borrow ends once no variable that may hold the reference can be read again, in the
+spirit of the non-lexical lifetimes of Rust~\cite{nll}. A reference returned by a function
+is taken to borrow from every reference passed to it, as there is no syntax for lifetimes. No formal model or proof has been attempted, unlike for
+Rust~\cite{rustbelt,oxide}.
 
 \textbf{Interpreter.} The interpreter directly evaluates the syntax tree. It checks for
 integer overflow, division by zero and list bounds, and places a limit on the number of
@@ -234,10 +245,14 @@ Devanagari names are mapped to valid C names by encoding each code point in
 hexadecimal. The generated code makes the same run time checks as the interpreter and
 stops with the same error messages. As C does not specify the order in which the arguments
 of a function are evaluated, these are stored in temporary variables whenever a call is
-involved, so that evaluation is always from left to right. In the present version the types known to the checker are not used during
-code generation; every value is represented by a 16 byte tagged structure and every
-operation is a call that inspects these tags. This keeps the generator small, but, as
-will be seen, limits the performance.
+involved, so that evaluation is always from left to right.
+
+An analysis of the whole program finds the variables, parameters, results and fields that
+can only hold an integer, a floating point number or a boolean, and these are represented by
+the corresponding C types. All other values are held in a 16 byte tagged structure. Strings,
+lists and structures are reference counted, and are freed when the count reaches zero. The
+count does not depend on the ownership checker, so that a mistake in the checker cannot by
+itself lead to a value being freed twice.
 
 \textbf{Input and editing.} As most keyboards do not have Devanagari keys, a phonetic
 input engine is provided which converts Roman text to Devanagari, for example
@@ -264,6 +279,43 @@ The following fragment shows a structure with a method that modifies it:
 इति
 \end{sankodecode}
 
+The next program defines an enum and a trait, and uses a match (\dn{परीक्ष्य}) to tell the
+choices apart:
+
+\begin{sankodecode}
+विकल्प आकृतिः
+    वृत्तम्(त्रिज्या: अंश६४)।
+    आयतः(दीर्घता: अंश६४, विस्तारः: अंश६४)।
+इति
+
+गुण मापनीय
+    क्रिया क्षेत्रफलम्(ऋण स्व) -> अंश६४।
+इति
+
+विधान आकृतिः: मापनीय
+    क्रिया क्षेत्रफलम्(ऋण स्व) -> अंश६४
+        परीक्ष्य स्व
+        यदा वृत्तम्(त्रि)
+            प्रति ३.१४ * त्रि * त्रि।
+        यदा आयतः(दी, वि)
+            प्रति दी * वि।
+        इति
+    इति
+इति
+
+क्रिया मुख्य() -> रिक्त
+    मान आकृतयः = [आकृतिः.वृत्तम्(त्रिज्या: १.०),
+                  आकृतिः.आयतः(दीर्घता: २.०, विस्तारः: ३.०)]।
+    प्रत्येक आ मध्ये आकृतयः
+        मुद्रय(आ.क्षेत्रफलम्())।
+    इति
+इति
+\end{sankodecode}
+
+\noindent
+It prints \dn{३.१४००} and \dn{६.००००}. The compiler reports an error if a choice does not
+have a branch.
+
 To exercise the language on somewhat larger programs, two character level language
 models over a short Sanskrit text (3,391 characters from
 \emph{Abhijñānaśākuntalam}, supplied with the source) were written in Sankode, along
@@ -289,11 +341,11 @@ serves only as a check that the different implementations agree.
 Table~\ref{tab:perf} lists the wall clock time for the complete process, including start
 up. The measurements were made on a laptop with an Intel Core i9-13900H processor and
 32~GB of memory running Windows~11, with MSVC 19.44 (\code{/O2}) for both the generated
-and the hand written C, and Python 3.14. Each entry is the median of 3 to 31 runs after
-one discarded run. Individual runs were within 10\% of the median for the programs that
-took more than 400~ms, but differed by up to about 45\% for the shorter ones. An empty
-Python program takes about 28~ms on this machine, which is a sizeable part of the shorter
-Python timings. The data files were stored with Unix line
+and the hand written C, and Python 3.14. Each entry is the median of 5 to 20 runs after
+one discarded run. For the programs that took more than 100~ms, other than the bigram model,
+individual runs were within 16\% of the median. The shorter ones differed by up to 70\%, as
+did the bigram model, which writes and reads a file. An empty Python program takes about
+27~ms on this machine, which is a sizeable part of the shorter Python timings. The data files were stored with Unix line
 endings, as the C program for the network does not read them otherwise.
 
 \begin{table}[ht]
@@ -305,23 +357,26 @@ Fibonacci(35), as this exceeds its limit on the number of statements.}
 \toprule
 Program & Interpreter & Native & Python & C \\
 \midrule
-Fibonacci(27), recursive & 1312 & 16 & 54 & 8 \\
-Fibonacci(35), recursive & --- & 468 & 1380 & 49 \\
-Bigram model & 408 & 113 & 72 & 32 \\
-Two layer network & 537 & 50 & 468 & 12 \\
+Fibonacci(27), recursive & 1273 & 9 & 53 & 8 \\
+Fibonacci(35), recursive & --- & 112 & 1261 & 48 \\
+Bigram model & 336 & 36 & 93 & 27 \\
+Two layer network & 461 & 16 & 439 & 12 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The native backend is 4 to 80 times faster than the interpreter. It is about 9 times
-faster than Python for the network, which is dominated by arithmetic in nested loops, and
-about 3 times faster for Fibonacci(35). For the bigram model, however, it is about 1.6
-times slower than Python. This program mostly manipulates strings, and in the present
-runtime accessing the $n$th character of a string requires a scan from the beginning
-followed by an allocation. This is the likely cause, though the program has not been
-profiled. When compared to hand written C the native backend is about 4 to 10 times slower
-on the three longer programs, which is not surprising given that the types are not used
-during code generation.
+The native backend is 9 to 145 times faster than the interpreter. It is about 28 times
+faster than Python for the network, which is dominated by arithmetic in nested loops, about
+11 times faster for Fibonacci(35), and about 2.6 times faster for the bigram model. When
+compared to hand written C it is about 2.3 times slower for Fibonacci(35), and about 1.3 times
+slower for the other two. Part of this difference is expected, as the generated code checks
+for integer overflow, list bounds and the depth of calls, which the C programs do not.
+
+In the version described earlier, the native backend took 468~ms for Fibonacci(35), 113~ms
+for the bigram model (which was slower than Python), and 50~ms for the network. The
+improvement comes mainly from two changes: the use of C types for plain numbers, and
+remembering the last position accessed in a string, as finding the $n$th character of a
+UTF-8 string otherwise requires a scan from the beginning.
 
 \subsection{Agreement between implementations}
 
@@ -329,62 +384,68 @@ For the two layer network all four implementations report the same loss (2.5655)
 generate identical text. For the bigram model all four report a loss of 2.7623, and again
 generate identical text for each of the three prompts.
 
-In an earlier version this was not so. The interpreter wrote floating point numbers to a
+When these were first compared, this was not so. The interpreter wrote floating point numbers to a
 file with four decimal places while the others used six, and this was sufficient to change
-the text generated for one of the prompts. This prompted a closer look at the two backends
-using a set of small programs written for this purpose, and a number of further
-differences were found in the native backend. For instance, the division of two integers gave a
-fraction, integer overflow and out of bounds access to a list were silently ignored, a
-list literal was created with twice its length, and assigning to a field of a structure
-did not compile. Function arguments were also evaluated from right to left when compiled
-using MSVC, as the order had been left to the C compiler.
+the text generated for one of the prompts. A closer look at the two backends using small
+programs revealed further differences. For instance, integer overflow and out of bounds
+access to a list were silently ignored in native code, and function arguments were evaluated
+from right to left when compiled using MSVC.
 
-These differences have since been corrected. The programs that exposed them are now part of the
-test suite: 26 programs are run through the interpreter and as native binaries, and the
-printed output and the error message, if any, are required to match (except for the
-wording of file errors, which comes from the operating system). The eight
-Sankode (\code{.}\dn{सङ्}) example programs supplied with the source also compile to native
-code and print the same output with both. Note that such tests can show the presence of
-differences but not their absence, and that only MSVC was available for these runs; GCC and
-Clang have not been tested. One difference is known to remain: a function that calls itself
-to a depth of 1,000 works in native code, but exhausts the stack of the interpreter.
+These have since been corrected, and the programs that exposed them were the start of the
+present test suite. Out of a total of 357 tests, 93 compare the two backends: the printed
+output and the error message, if any, are required to match (except for the wording of file
+errors, which comes from the operating system). The native programs in these tests also
+check that no value is used after it is freed, and that everything has been freed at the end.
+The eleven Sankode (\code{.}\dn{सङ्}) example programs supplied with the source are compared
+in the same way. All of these are run for every change using MSVC on Windows, and GCC and
+Clang on Linux. Note that such tests can show the presence of differences but not their
+absence.
+
+\subsection{Ownership checker}
+
+The checker was compared with a separate simulation using randomly generated programs that
+create, move, change and borrow lists, within branches and loops. The simulation runs each
+program along up to 150 random paths, and notes if a reference is read after the value it
+refers to has been changed, moved or destroyed, or if a moved value is used. Of the 12,000
+programs, the simulation found such an error in 7,438, and the checker rejected all of these.
+It also rejected 539 (about 12\%) of the remaining 4,562. Some of these may contain an error
+on a path that was not tried, while others are correct programs for which the checker is too
+strict. The generated programs do not cover structures, enums or traits, and this
+comparison is not a proof of soundness. The generator is not a part of the source
+repository as yet.
+
+\subsection{Memory}
+
+A loop that creates 200,000 lists of 100 elements each, with only one in use at a time,
+reaches a peak of about 4~MB in native code and 7~MB in the interpreter. In the version
+described earlier the native program reached 320~MB, as it did not free memory.
 
 \section{Limitations}
 
-The static checks in Sankode should presently be seen as a help in finding mistakes, and
-not as a guarantee of memory safety. The main limitations are as follows.
+The static checks in Sankode should be seen as a help in finding mistakes, and not as a
+proven guarantee. The main limitations are as follows.
 
-\textbf{The ownership checker is unsound.} The following are accepted, though each would
-be rejected by Rust: moving a value in the body of a loop, so that it is moved again in
-the next iteration; moving a value while it is borrowed; and returning a reference to a
-local variable. None of these leads to a memory error at present, but only since the
-interpreter uses reference counting and the native backend never frees memory.
+\textbf{The ownership checker rejects some valid programs.} Borrowing one field of a
+structure borrows the whole structure, so that another field cannot be changed at the same
+time. After a branch or a loop the checker assumes the most that may have happened there.
+Further, a number cannot be changed through a mutable reference to it.
 
-\textbf{It is also overly strict.} A variable remains borrowed even after the block in
-which the borrow was made has ended. Further, the result of a user defined function is
-treated as a value to be moved even when it is an integer, as the ownership checker does
-not have access to the inferred types. Assigning through a mutable reference to a scalar
-is not supported.
+\textbf{Memory is not managed by ownership.} Though a list or structure has a single owner in a
+checked program, memory is reclaimed by reference counting, which has a cost at run time.
+In Sanskript, where the static checks are skipped, a list can be made to contain itself and
+is then never freed.
 
-\textbf{The native backend does not reclaim memory.} A loop that creates 200,000 lists
-of 100 elements each, with only one in use at a time, reached 320~MB in native code as
-against 7~MB in the interpreter. Hence, though there are no garbage collection pauses,
-long running programs are not practical as yet. Freeing a value when its owner goes out
-of scope would address this, but can be done safely only after the ownership checker
-is made sound.
-
-\textbf{The language is incomplete.} Apart from the reserved words in
-Table~\ref{tab:kw}, there are no logical operators (and, or, not), and no modules. The
-smaller integer types are recognized by name but cannot be initialized from a literal. A
-function that does not return a value on all paths is accepted, and the elements of a list
-can be modified even when the list is bound without \dn{विकार्य}.
+\textbf{The language is incomplete.} There are no generic types or functions other than the
+built-in lists, and no closures. Traits cannot be given to lists, to types that contain
+references, or to types from another module. Modules are searched for only in the folder of
+the program, all of their contents are visible, and they cannot be used in Sankode Studio.
+Calls can be nested to a depth of 10,000, beyond which the program stops with an error.
 
 \textbf{Script handling needs more care.} Latin identifiers are accepted by the lexer, so
-that the use of Devanagari is a convention and is not enforced. On the other hand, the
-zero width joiner and non-joiner, which are used to control the shape of conjuncts and
-for which the Unicode standard gives specific guidance~\cite{uax31}, are rejected within
-identifiers. Strings are measured and indexed by code points, and hence a syllable such
-as \dn{क्षि} has a length of four.
+that the use of Devanagari is a convention and is not enforced. The zero width joiner and
+non-joiner are ignored everywhere within a name, whereas the Unicode standard gives more
+specific guidance~\cite{uax31}. Strings are measured and indexed by code points, and hence a
+syllable such as \dn{क्षि} has a length of four.
 
 \textbf{No user study has been carried out.} Whether a language such as this in fact
 makes programming easier for those who read Devanagari is an open question. The keywords
@@ -398,10 +459,12 @@ language with Devanagari keywords, numerals and punctuation, along with its inte
 native backend and input tools. It is shown that such a language can be taken from
 source text to a native binary with a fairly small amount of code, and that the danda and
 \dn{इति} are workable replacements for the semicolon and the curly brace. The
-measurements also indicate where the present implementation falls short. The immediate
-tasks are to base the ownership checker on control flow, and to then use the
-type and ownership information for generating better C code and for reclaiming memory. A
-study with actual users would be needed to evaluate the usefulness of the language itself.
+performance of the native programs is within a factor of about 2.3 of hand written C for the
+workloads considered, and the ownership checker, which was unsound in the version described earlier, now
+follows the control flow of the program. The immediate tasks are to track the borrows of
+individual fields, and to use the ownership information to avoid reference counting where
+possible. A study with actual users would be needed to evaluate the usefulness of the language
+itself.
 
 The complete code is available at \url{https://github.com/tovganesh/sankode} under the
 MIT license. The author hopes that others interested in programming in Indian languages
@@ -411,8 +474,9 @@ will contribute towards its further development.
 \section*{Acknowledgments}
 The initial code was generated from the concept provided by the author using Antigravity
 (Google), an AI based development tool. A second generative AI tool (Claude, Anthropic) was used in reviewing the source code, in
-correcting the native backend, in writing the test programs and carrying out the measurements reported here, and in drafting the
-text. The author takes full responsibility for the contents.
+correcting and extending the language, the static checks and the native backend under the
+direction of the author, in writing the test programs and carrying out the measurements
+reported here, and in drafting the text. The author takes full responsibility for the contents.
 
 \begin{thebibliography}{99}\small
 \bibitem{guo} Guo, P. J. Non-Native English Speakers Learning Computer Programming:

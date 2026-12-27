@@ -125,14 +125,14 @@ Median wall clock time in milliseconds for the complete process, including start
 
 | Program | Interpreter | Native | Python | C |
 |---|---:|---:|---:|---:|
-| Fibonacci(27), recursive | 3107 | 17 | 128 | 16 |
-| Fibonacci(35), recursive | — | 150 | 3633 | 116 |
-| Bigram model | 1064 | 59 | 153 | 41 |
-| Two layer ReLU network (inference) | 1584 | 35 | 1312 | 37 |
+| Fibonacci(27), recursive | 1273 | 9 | 53 | 8 |
+| Fibonacci(35), recursive | — | 112 | 1261 | 48 |
+| Bigram model | 336 | 36 | 93 | 27 |
+| Two layer ReLU network (inference) | 461 | 16 | 439 | 12 |
 
-The native backend is about 18 to 180 times faster than the interpreter, and about 2.6 to 37 times faster than Python. It takes up to about 1.4 times as long as hand-written C. Native code uses plain C numbers wherever the whole program shows that nothing else can arrive; numbers read from a `सूची` still carry their type. Fibonacci(35) exceeds the interpreter's limit on the number of statements.
+The native backend is about 9 to 145 times faster than the interpreter, and about 2.6 to 28 times faster than Python. It takes up to about 2.3 times as long as hand-written C. Native code uses plain C numbers wherever the whole program shows that nothing else can arrive; numbers read from a `सूची` still carry their type. Fibonacci(35) exceeds the interpreter's limit on the number of statements.
 
-Measured in one run on an Intel Core i9-13900H running Windows 11, with MSVC 19.44 (`/O2`) and Python 3.14, while other programs were open. Compare the columns with each other, and not with the times in the [technical report](paper/sankode.pdf): those are for the slower native code of tag `arxiv-v1`, on a less busy machine.
+Measured in one run on an Intel Core i9-13900H running Windows 11, with MSVC 19.44 (`/O2`) and Python 3.14. The [technical report](paper/sankode.pdf) describes how these were measured.
 
 ---
 
