@@ -56,7 +56,7 @@ fn a_long_row_of_constants_is_no_problem() {
 
 #[test]
 fn only_constants_and_operators_make_a_constant() {
-    for value in ["च + १", "[१, २]", "सूत्र_दैर्घ्यम्(\"अ\")", "फ()", "\"अ\"[०]", "ऋण ५", "प.क", "१ + च"] {
+    for value in ["च + १", "[१, च]", "[सूत्र_रूप(१)]", "पेटी(क: ऋण ५)", "सूत्र_दैर्घ्यम्(\"अ\")", "फ()", "\"अ\"[०]", "ऋण ५", "प.क", "१ + च"] {
         let source = format!("मान च = ५।\nस्थिर उ = {}।", value);
         assert!(matches!(answer(&source), Err(ConstantError::NotConstant { .. })), "{}", value);
     }
@@ -105,4 +105,22 @@ fn a_session_keeps_its_constants() {
         assert_eq!(interpreter.define_constants(), Ok(()));
     }
     assert_eq!(interpreter.global_env.borrow().get("ख"), Some(Value::Integer(10)));
+}
+
+#[test]
+fn lists_structures_and_choices_can_be_constants() {
+    let shapes = "संरचना पेटी\nक: पूर्ण६४।\nस: सूची[सूत्र]।\nइति\nविकल्प आकृतिः\nवृत्तम्(त्रि: अंश६४)।\nबिन्दुः।\nइति\n";
+    for (value, expected) in [
+        ("[ना, \"आ\" + न]", "[अ, आ२]"),
+        ("[[न], [न * २, -न]]", "[[२], [४, -२]]"),
+        ("[पेटी(क: न, स: [ना])]", "[पेटी(क: २, स: [अ])]"),
+        ("[आकृतिः.वृत्तम्(त्रि: १.५), आकृतिः.बिन्दुः]", "[वृत्तम्(त्रि: १.५०००), बिन्दुः]"),
+    ] {
+        let source = format!("मुद्रय(उ)।\nस्थिर उ = {}।\nस्थिर न = २।\nस्थिर ना = \"अ\"।\n{}", value, shapes);
+        let (printed, result) = run(&source);
+        assert_eq!(result, Ok(Value::Unit), "{}", value);
+        assert_eq!(printed, [expected]);
+    }
+    assert!(matches!(answer("स्थिर उ = [१.० / ०.०]।"), Err(ConstantError::NotFinite { .. })));
+    assert!(matches!(answer("स्थिर उ = [क]।\nस्थिर क = [उ]।"), Err(ConstantError::Circular { .. })));
 }

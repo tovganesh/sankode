@@ -63,7 +63,9 @@ impl Names<'_> {
                 }
             }
             TopLevelItem::Impl(block) => {
-                self.own(&mut block.target);
+                if !BUILTIN_TYPES.contains(&block.target.as_str()) {
+                    self.own(&mut block.target);
+                }
                 if let Some(of) = &mut block.of {
                     self.own(of);
                 }

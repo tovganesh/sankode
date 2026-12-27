@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use sankode_core::{ast::*, Span};
+use sankode_core::{ast::*, integer_range, Span};
 use sankode_eval::{constant_values, ConstantError, Value};
 use thiserror::Error;
 
@@ -205,6 +205,10 @@ fn c_string(s: &str) -> String {
     out
 }
 
+/// The built-in types that can have methods, after the C name of their values.
+const PLAIN_TYPES: [(&str, &str); 4] =
+    [("SNK_INT", "पूर्ण६४"), ("SNK_FLOAT", "अंश६४"), ("SNK_STR", "सूत्र"), ("SNK_BOOL", "द्वैध")];
+
 /// The value of a constant, as if it were written in the program.
 fn literal(value: Value) -> Expr {
     let kind = match value {
@@ -212,7 +216,7 @@ fn literal(value: Value) -> Expr {
         Value::Float(f) => ExprKind::DevanagariFloat(f, String::new()),
         Value::String(s) => ExprKind::StringLiteral(s),
         Value::Bool(b) => ExprKind::BoolLiteral(b),
-        _ => unreachable!("constants are plain values and texts"),
+        _ => unreachable!("the value holds no others"),
     };
     Expr { kind, span: Span::default() }
 }
@@ -253,6 +257,11 @@ fn is_literal(expr: &Expr) -> bool {
     )
 }
 
+/// Whether this built-in converts to the number type it is named after.
+fn is_conversion(callee: &str) -> bool {
+    integer_range(callee).is_some() || matches!(callee, "अंश३२" | "अंश६४")
+}
+
 /// Whether the value is always a number, a boolean or nothing. Types cannot
 /// tell, because a value from an untyped list may be used as any type.
 fn is_uncounted(expr: &Expr) -> bool {
@@ -262,6 +271,7 @@ fn is_uncounted(expr: &Expr) -> bool {
         ExprKind::Binary { op: BinaryOp::Add, left, right } => is_uncounted(left) && is_uncounted(right),
         ExprKind::Binary { .. } => true,
         ExprKind::Choice { fields, .. } => fields.is_empty(),
+        ExprKind::Call { callee, .. } if is_conversion(callee) => true,
         ExprKind::Call { callee, .. } => matches!(
             callee.as_str(),
             "मुद्रय" | "अंशाङ्क" | "पूर्णाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम"
@@ -306,7 +316,8 @@ fn contains_call(expr: &Expr) -> bool {
 
 impl CodeGenerator {
     pub fn new(program: &Program) -> Result<Self, CodegenError> {
-        let constants = constant_values(program)?.into_iter().map(|(name, value)| (name, literal(value))).collect();
+        let plain = constant_values(program)?.into_iter().filter(|(_, value)| !value.holds_values());
+        let constants = plain.map(|(name, value)| (name, literal(value))).collect();
         Ok(CodeGenerator {
             current_struct: None,
             kinds: Kinds::of(program, &constants),
@@ -553,7 +564,8 @@ impl CodeGenerator {
             let mm = mangle_ident(mname);
             let decls: String = (0..*param_count).map(|i| format!(", SnkValue a{}", i)).collect();
             out.push_str(&format!("static inline SnkValue snk_call{}_{}(SnkValue target{}) {{\n", param_count, mm, decls));
-            out.push_str("    switch (target.type_tag) {\n");
+            let mut plain_cases = String::new();
+            let mut tagged_cases = String::new();
             for st_name in st_list {
                 let sm = mangle_ident(st_name);
                 let body = self.kinds.method(st_name, mname).expect("every method is known");
@@ -564,20 +576,36 @@ impl CodeGenerator {
                     .enumerate()
                     .map(|(i, kind)| format!(", {}", unboxed(&format!("a{}", i), kind)))
                     .collect();
-                let tags = self.choice_tags(st_name);
-                let (cases, receiver) = if tags.is_empty() {
-                    (format!("case TAG_{}: ", sm), format!("({}*)target.as.ptr", sm))
-                } else {
-                    (tags.map(|tag| format!("case {}: ", tag)).collect(), "target".to_string())
+                let plain = PLAIN_TYPES.iter().find(|(_, name)| name == st_name);
+                let (cases, receiver) = match plain {
+                    Some((c_type, _)) => (format!("case {}: ", c_type), "target".to_string()),
+                    None if self.struct_defs.contains_key(st_name) => {
+                        (format!("case TAG_{}: ", sm), format!("({}*)target.as.ptr", sm))
+                    }
+                    None => (self.choice_tags(st_name).map(|tag| format!("case {}: ", tag)).collect(), "target".to_string()),
                 };
                 let call = Operand { code: format!("{}_{}({}{})", sm, mm, receiver, args), kind: self.kinds.result(body) };
-                out.push_str(&format!("        {}return {};\n", cases, call.boxed()));
+                let all_cases = if plain.is_some() { &mut plain_cases } else { &mut tagged_cases };
+                all_cases.push_str(&format!("        {}return {};\n", cases, call.boxed()));
             }
-            out.push_str("    }\n");
+            // Plain values have no tag.
+            for (selector, cases) in [("type", plain_cases), ("type_tag", tagged_cases)] {
+                if !cases.is_empty() {
+                    out.push_str(&format!("    switch (target.{}) {{\n{}        default: break;\n    }}\n", selector, cases));
+                }
+            }
             out.push_str(&format!(
                 "    if (target.type == SNK_PTR || target.type == SNK_CHOICE) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", snk_type_names[target.type_tag], {});\n",
                 c_string(mname)
             ));
+            for (c_type, name) in PLAIN_TYPES {
+                out.push_str(&format!(
+                    "    if (target.type == {}) snk_fail(\"अज्ञाता क्रिया (Undefined function) '%s.%s'\", {}, {});\n",
+                    c_type,
+                    c_string(name),
+                    c_string(mname)
+                ));
+            }
             out.push_str("    snk_type_error(\"विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)\");\n");
             out.push_str("}\n\n");
         }
@@ -681,7 +709,7 @@ int main(int argc, char** argv) {{
     }
 
     fn self_parameter(&self, parent: &str) -> String {
-        if self.choice_tags(parent).is_empty() {
+        if self.struct_defs.contains_key(parent) {
             format!("{}* _self", mangle_ident(parent))
         } else {
             "SnkValue _self".to_string()
@@ -1095,7 +1123,7 @@ int main(int argc, char** argv) {{
                     return self.gen_expr(&value, pre);
                 }
                 let code = match &self.current_struct {
-                    Some(st) if id == "स्व" && !self.choice_tags(st).is_empty() => "_self".to_string(),
+                    Some(st) if id == "स्व" && !self.struct_defs.contains_key(st) => "_self".to_string(),
                     Some(st) if id == "स्व" => format!("snk_val_ptr((void*)_self, TAG_{})", mangle_ident(st)),
                     _ => self.variable_name(id),
                 };
@@ -1143,6 +1171,19 @@ int main(int argc, char** argv) {{
                     (UnaryOp::Not, _) => from_runtime(kind, format!("snk_not({})", inner.boxed())),
                     (UnaryOp::Neg, _) => from_runtime(kind, format!("snk_neg({})", inner.boxed())),
                 }
+            }
+            ExprKind::Call { callee, args } if is_conversion(callee) && args.len() == 1 => {
+                let value = self.gen_use(&args[0], Use::Look, pre)?;
+                let Some((low, high)) = integer_range(callee) else {
+                    let number = if value.kind == Kind::Float { value.code } else { format!("snk_checked_float({})", value.boxed()) };
+                    let code = if callee == "अंश३२" { format!("((double)(float){})", number) } else { number };
+                    return new_value(Kind::Float, code);
+                };
+                let number = if value.kind == Kind::Int { value.code } else { format!("snk_checked_int({})", value.boxed()) };
+                if (low, high) == (i64::MIN, i64::MAX) {
+                    return new_value(Kind::Int, number);
+                }
+                new_value(Kind::Int, format!("snk_fit({}, {}, {}, {})", number, c_int(low), c_int(high), c_string(callee)))
             }
             ExprKind::Call { callee, args } => {
                 // The same names, and only those, as the interpreter's built-ins.
@@ -1491,8 +1532,28 @@ fn try_compilers(source: &Path, output_exe: &Path, unique: &str) -> Result<(), C
 }
 
 pub fn generate_c_source(program: &Program) -> Result<String, CodegenError> {
-    let mut cg = CodeGenerator::new(program)?;
-    cg.generate_c(program)
+    let program = with_shared_constants(program)?;
+    let mut cg = CodeGenerator::new(&program)?;
+    cg.generate_c(&program)
+}
+
+/// The program with a top-level variable for each constant that is a list,
+/// structure or choice. They get their values before anything else runs.
+fn with_shared_constants(program: &Program) -> Result<Program, CodegenError> {
+    let declared = program.items.iter().filter_map(|item| match item {
+        TopLevelItem::Constant(constant) => Some((constant.name.as_str(), constant)),
+        _ => None,
+    });
+    let declared: HashMap<&str, &ConstantDecl> = declared.collect();
+    let shared: Vec<String> =
+        constant_values(program)?.into_iter().filter(|(_, value)| value.holds_values()).map(|(name, _)| name).collect();
+    let is_shared = |item: &TopLevelItem| matches!(item, TopLevelItem::Constant(constant) if shared.contains(&constant.name));
+    let variables = shared.iter().map(|name| {
+        let ConstantDecl { name, type_ann, value, span } = declared[name.as_str()].clone();
+        TopLevelItem::Statement(Statement::VarDecl { name, is_mut: false, type_ann, init: value, span })
+    });
+    let others = program.items.iter().filter(|item| !is_shared(item)).cloned();
+    Ok(Program { items: variables.chain(others).collect() })
 }
 
 pub fn compile_program_to_binary(program: &Program, output_exe: &Path) -> Result<(), CodegenError> {
@@ -1786,11 +1847,10 @@ static inline SnkValue snk_choice_of(int32_t tag, int32_t count, const SnkValue*
 }
 static inline SnkValue snk_choice_value(SnkValue v, int32_t i) { return ((SnkValue*)(void*)((SnkStruct*)v.as.ptr + 1))[i]; }
 
-/* Conditions: only booleans and integers can be true */
+/* Conditions */
 static inline bool snk_to_bool(SnkValue v) {
-    if (v.type == SNK_BOOL) return v.as.b;
-    if (v.type == SNK_INT) return v.as.i != 0;
-    return false;
+    if (v.type != SNK_BOOL) snk_type_error("द्वैधम् अपेक्षितम् (Expected a boolean)");
+    return v.as.b;
 }
 
 /* Text building; numbers are written with Devanagari digits */
@@ -2014,6 +2074,19 @@ static inline int64_t snk_checked_int(SnkValue a) {
     if (a.type != SNK_INT) snk_type_error("पूर्ण६४ अपेक्षितम्");
     return a.as.i;
 }
+static inline double snk_checked_float(SnkValue a) {
+    if (a.type != SNK_FLOAT) snk_type_error("अंश६४ अपेक्षितम्");
+    return a.as.f;
+}
+/* Conversion to a smaller integer type */
+static inline int64_t snk_fit(int64_t i, int64_t low, int64_t high, const char* type) {
+    if (i < low || i > high) {
+        SnkBuf digits = {0};
+        snk_buf_value(&digits, snk_val_int(i));
+        snk_fail("अतिप्रवाहः (Integer overflow): '%s' '%s' प्रकारे न माति (does not fit)", digits.s, type);
+    }
+    return i;
+}
 static inline SnkValue snk_not(SnkValue a) {
     if (a.type == SNK_BOOL) return snk_val_bool(!a.as.b);
     snk_type_error("अमान्या एकपदीय-क्रिया");
@@ -2069,10 +2142,36 @@ static inline SnkValue snk_list_of(int64_t count, const SnkValue* values) {
     return snk_val_list(l);
 }
 
+/* The lists and structures being copied, from the innermost outwards */
+typedef struct SnkAround { const void* place; const struct SnkAround* next; } SnkAround;
+
+static inline bool snk_is_struct(SnkValue v); /* and not a choice */
+
+/* A copy that shares no list and no structure with v. Nothing can change a
+   choice, so it can be shared. */
+static SnkValue snk_copy(SnkValue v, const SnkAround* outer) {
+    bool is_struct = snk_is_struct(v);
+    if (v.type != SNK_LIST && !is_struct) return snk_keep(v);
+    for (const SnkAround* a = outer; a; a = a->next)
+        if (a->place == v.as.ptr) snk_type_error("स्वयं धारयन्ती सूची न प्रतिलिप्यते (A list that contains itself cannot be copied)");
+    SnkAround around = { v.as.ptr, outer };
+    if (is_struct) {
+        const SnkStruct* st = (const SnkStruct*)v.as.ptr;
+        SnkValue made = snk_choice_of(st->tag, st->field_count, (const SnkValue*)(const void*)(st + 1));
+        SnkValue* fields = (SnkValue*)(void*)((SnkStruct*)made.as.ptr + 1);
+        for (int32_t i = 0; i < st->field_count; i++) fields[i] = snk_copy(fields[i], &around);
+        return made;
+    }
+    SnkList* made = snk_alloc_list(v.as.list->len);
+    for (int64_t i = 0; i < v.as.list->len; i++) made->items[i] = snk_copy(v.as.list->items[i], &around);
+    made->len = v.as.list->len;
+    return snk_val_list(made);
+}
+
 static inline SnkValue snk_list_create(SnkValue len_val, SnkValue def_val) {
     if (len_val.type != SNK_INT || len_val.as.i < 0) snk_type_error("आकारः पूर्ण६४ भवेत्");
     SnkList* l = snk_alloc_list(len_val.as.i);
-    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = snk_keep(def_val);
+    for (int64_t i = 0; i < len_val.as.i; i++) l->items[i] = snk_copy(def_val, NULL);
     l->len = len_val.as.i;
     return snk_val_list(l);
 }

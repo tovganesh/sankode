@@ -3,20 +3,23 @@
 //! loops until nothing new is learned.
 //!
 //! - A list, structure or string variable is used up when it is moved.
-//! - A borrow lasts as long as a variable that may hold the reference: until the
-//!   end of that variable's block, or until it gets another value.
+//! - A borrow lasts while a variable that may hold the reference may still be
+//!   read with the value it has.
 //! - A list or structure has one owner, so none can be moved out of another
 //!   value or from behind a reference. Strings never change and are copied.
 //! - A प्रत्येक borrows its list until it ends.
 //! - A परीक्ष्य lends the values that a branch names until that branch ends.
 //! - A constant is never used up, and lasts as long as the program.
-//! - A value read from a सूची of unnamed element type has no known type. Such
-//!   values are not followed.
+//! - A value read from a सूची of unnamed element type is a plain value or a
+//!   string, and is copied. The type checker keeps everything else out.
+
+mod uses;
 
 use sankode_core::{BinaryOp, Branch, Expr, ExprKind, FunctionDecl, Repeated, Span, Statement, TopLevelItem};
 use sankode_semantics::{FuncSignature, Type, TypedProgram};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
+use uses::{add_expr, read_by_block, Block, Names};
 
 #[derive(Error, Debug, PartialEq)]
 pub enum BorrowError {
@@ -114,6 +117,16 @@ struct Loop {
     after_continue: State,
 }
 
+/// A point near the statement being checked.
+#[derive(Clone, Copy, PartialEq)]
+enum Point {
+    Before,
+    After,
+    /// Where a भङ्ग leads, and where an अनुवृत्त leads.
+    AfterBreak,
+    AfterContinue,
+}
+
 /// A function, or a method with the name of its structure.
 type Callable = (Option<String>, String);
 
@@ -148,6 +161,12 @@ struct Checker<'a> {
     state: State,
     /// The loops around the current statement, innermost last.
     loops: Vec<Loop>,
+    /// The blocks around the current statement, innermost last.
+    blocks: Vec<Block<'a>>,
+    /// The borrows of the प्रत्येक around the current statement, which last until it ends.
+    repeated: Vec<VarId>,
+    /// The top-level variables that functions use.
+    used_by_functions: BTreeSet<String>,
     /// References in values that the current statement has made but not yet stored.
     temporaries: Vec<Loan>,
     /// Where each variable was last borrowed, for messages.
@@ -168,6 +187,9 @@ pub fn check_ownership(program: &TypedProgram) -> Check {
         scopes: vec![Vec::new()],
         state: State::default(),
         loops: Vec::new(),
+        blocks: Vec::new(),
+        repeated: Vec::new(),
+        used_by_functions: BTreeSet::new(),
         temporaries: Vec::new(),
         borrowed_at: HashMap::new(),
         in_function: false,
@@ -180,6 +202,8 @@ pub fn check_ownership(program: &TypedProgram) -> Check {
     let direct = checker.check_functions()?;
     checker.all_effects = include_callees(direct);
     checker.check_functions()?;
+    let names = |effects: &Effects| [&effects.used, &effects.changed].into_iter().flatten().chain(effects.borrowed.keys()).cloned().collect::<Vec<_>>();
+    checker.used_by_functions = checker.all_effects.values().flat_map(names).collect();
     checker.check_top_level()
 }
 
@@ -216,6 +240,15 @@ fn without_borrow(expr: &Expr) -> &Expr {
     }
 }
 
+/// The name of the variable or constant that `expr` is a part of.
+fn whole_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name),
+        ExprKind::FieldAccess { target, .. } | ExprKind::Index { target, .. } => whole_name(target),
+        _ => None,
+    }
+}
+
 fn without_reference(ty: &Type) -> &Type {
     match ty {
         Type::Reference(inner) | Type::MutReference(inner) => inner,
@@ -233,7 +266,7 @@ impl<'a> Checker<'a> {
         self.scopes = vec![Vec::new()];
         for item in &program.program.items {
             if let TopLevelItem::Statement(Statement::VarDecl { name, type_ann, init, .. }) = item {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
+                let ty = program.variable_type(type_ann.as_ref(), init);
                 self.define(name, ty, false);
             }
         }
@@ -277,10 +310,12 @@ impl<'a> Checker<'a> {
         Ok(all)
     }
 
-    fn check_function(&mut self, func: &FunctionDecl, signature: Option<&FuncSignature>) -> Check<Effects> {
+    fn check_function(&mut self, func: &'a FunctionDecl, signature: Option<&FuncSignature>) -> Check<Effects> {
         self.state = State::default();
         self.effects = Effects::default();
         self.loops.clear();
+        self.blocks.clear();
+        self.repeated.clear();
         self.scopes.truncate(1);
         self.scopes.push(Vec::new());
         self.return_type = signature.map_or(Type::Unknown, |s| s.return_type.clone());
@@ -291,7 +326,7 @@ impl<'a> Checker<'a> {
             self.define(&param.name, ty, param.name != "स्व");
         }
         self.scopes.push(Vec::new());
-        self.check_statements(&func.body)?;
+        self.check_statements(&func.body, None)?;
         if !self.state.unreachable {
             self.check_nothing_local_escapes()?;
         }
@@ -304,11 +339,13 @@ impl<'a> Checker<'a> {
         self.variables.clear();
         self.scopes = vec![Vec::new()];
         self.state = State::default();
-        for item in &program.program.items {
-            if let TopLevelItem::Statement(stmt) = item {
-                self.check_statement(stmt)?;
-            }
-        }
+        self.blocks.clear();
+        self.repeated.clear();
+        let statements = program.program.items.iter().filter_map(|item| match item {
+            TopLevelItem::Statement(stmt) => Some(stmt),
+            _ => None,
+        });
+        self.check_each(statements, None)?;
         // The program then runs मुख्य.
         let main = program.program.items.iter().find_map(|item| match item {
             TopLevelItem::Function(func) if func.name == "मुख्य" => Some(func.span),
@@ -375,9 +412,69 @@ impl<'a> Checker<'a> {
 
     // --- Statements ----------------------------------------------------------
 
-    fn check_block(&mut self, body: &[Statement]) -> Check {
-        self.in_scope(|checker| checker.check_statements(body))
+    fn check_block(&mut self, body: &'a [Statement]) -> Check {
+        self.in_scope(|checker| checker.check_statements(body, None))
     }
+
+    // --- The end of borrows --------------------------------------------------
+
+    /// Whether a variable called `name` may be read from this point on with the
+    /// value it has. Other variables of that name may be meant too.
+    fn is_read_from(&self, name: &str, point: Point) -> bool {
+        let mut blocks = self.blocks.iter().rev();
+        match point {
+            Point::Before => {
+                let Some(block) = blocks.next() else { return false };
+                if block.reads(name, block.current) || block.next_pass.as_ref().is_some_and(|names| names.contains(name)) {
+                    return true;
+                }
+            }
+            Point::After => {}
+            Point::AfterBreak | Point::AfterContinue => {
+                let body = blocks.by_ref().find_map(|block| block.next_pass.as_ref());
+                if point == Point::AfterContinue && body.is_some_and(|names| names.contains(name)) {
+                    return true;
+                }
+            }
+        }
+        blocks.any(|block| {
+            block.reads(name, block.current + 1) || block.next_pass.as_ref().is_some_and(|names| names.contains(name))
+        })
+    }
+
+    /// Forgets the references that nothing reads from this point on.
+    fn end_borrows(&mut self, point: Point) {
+        self.end_borrows_except(|checker, name| checker.is_read_from(name, point));
+    }
+
+    /// Forgets the references in variables that neither `is_read` nor something
+    /// that holds a reference to them needs.
+    fn end_borrows_except(&mut self, is_read: impl Fn(&Self, &str) -> bool) {
+        if self.state.held.values().all(Loans::is_empty) {
+            return;
+        }
+        let is_kept = |var: VarId| {
+            let variable = &self.variables[var];
+            // The caller sees what is stored through a चलऋण parameter.
+            let is_seen_by_caller =
+                self.in_function && self.scopes[1].contains(&var) && matches!(variable.ty, Type::MutReference(_));
+            let is_seen_by_functions =
+                !self.in_function && self.scopes[0].contains(&var) && self.used_by_functions.contains(&variable.name);
+            is_seen_by_caller || is_seen_by_functions || is_read(self, &variable.name)
+        };
+        let mut needed: Vec<VarId> = self.state.held.keys().copied().filter(|&var| is_kept(var)).collect();
+        needed.extend(&self.repeated);
+        needed.extend(self.temporaries.iter().map(|loan| loan.var));
+        let mut kept = BTreeSet::new();
+        while let Some(var) = needed.pop() {
+            if kept.insert(var) {
+                needed.extend(self.state.held.get(&var).into_iter().flatten().map(|loan| loan.var));
+            }
+        }
+        self.state.held.retain(|var, _| kept.contains(var));
+    }
+
+    // --- Blocks --------------------------------------------------------------
 
     /// A condition is a scope of its own, for the temporary values it borrows.
     fn check_condition(&mut self, condition: &Expr) -> Check {
@@ -412,21 +509,34 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn check_statements(&mut self, body: &[Statement]) -> Check {
-        for stmt in body {
+    /// Checks the statements of a block. For the body of a loop, `next_pass` holds
+    /// the names that another pass may read.
+    fn check_statements(&mut self, body: &'a [Statement], next_pass: Option<Names<'a>>) -> Check {
+        self.check_each(body.iter(), next_pass)
+    }
+
+    fn check_each(&mut self, body: impl Iterator<Item = &'a Statement> + Clone, next_pass: Option<Names<'a>>) -> Check {
+        self.blocks.push(Block::new(body.clone(), next_pass));
+        for (i, stmt) in body.enumerate() {
             if self.state.unreachable {
                 break;
             }
+            self.blocks.last_mut().expect("pushed above").current = i;
+            self.end_borrows(Point::Before);
             self.check_statement(stmt)?;
         }
+        if !self.state.unreachable {
+            self.end_borrows(Point::After);
+        }
+        self.blocks.pop();
         Ok(())
     }
 
-    fn check_statement(&mut self, stmt: &Statement) -> Check {
+    fn check_statement(&mut self, stmt: &'a Statement) -> Check {
         let program = self.program;
         match stmt {
             Statement::VarDecl { name, type_ann, init, .. } => {
-                let ty = type_ann.as_ref().map_or_else(|| program.type_of(init).clone(), |ann| program.annotated_type(ann));
+                let ty = program.variable_type(type_ann.as_ref(), init);
                 let loans = self.take_as(init, &ty, false)?;
                 let var = self.define(name, ty, true);
                 self.state.held.insert(var, loans);
@@ -436,6 +546,7 @@ impl<'a> Checker<'a> {
                 let ty = self.variables[var].ty.clone();
                 let loans = self.take_as(value, &ty, false)?;
                 self.temporaries.extend(&loans);
+                self.end_borrows(Point::After);
                 self.require_not_borrowed(var, *span)?;
                 self.record_change(var);
                 self.require_storable(var, &loans)?;
@@ -449,6 +560,8 @@ impl<'a> Checker<'a> {
                     _ => Type::Unknown,
                 };
                 let loans = self.take_as(value, &ty, false)?;
+                self.temporaries.extend(&loans);
+                self.end_borrows_except(|checker, name| name == target || checker.is_read_from(name, Point::After));
                 self.change_part(var, loans, *span)?;
             }
             Statement::IndexAssignment { target, index, value, span } => {
@@ -456,6 +569,8 @@ impl<'a> Checker<'a> {
                 let loans = self.take_as(value, &self.element_type(target), false)?;
                 self.temporaries.extend(&loans);
                 if let Some(var) = self.place(target)?.var {
+                    let changed = self.name(var);
+                    self.end_borrows_except(|checker, name| name == changed || checker.is_read_from(name, Point::After));
                     self.change_part(var, loans, *span)?;
                 }
             }
@@ -472,9 +587,16 @@ impl<'a> Checker<'a> {
             Statement::While { condition, body, .. } => {
                 // The condition never ends यावत् सत्यम्.
                 let is_endless = matches!(condition.kind, ExprKind::BoolLiteral(true));
-                self.check_loop(is_endless, |checker| checker.check_condition(condition), |checker| checker.check_statements(body))?;
+                let mut next_pass = read_by_block(body);
+                add_expr(condition, &mut next_pass);
+                let start = |checker: &mut Self| {
+                    checker.end_borrows(Point::Before);
+                    checker.check_condition(condition)
+                };
+                self.check_loop(is_endless, start, |checker| checker.check_statements(body, Some(next_pass.clone())))?;
             }
             Statement::ForEach { name, repeated, body, .. } => self.in_scope(|checker| {
+                let outer_repeated = checker.repeated.len();
                 let (item, loans) = match repeated {
                     Repeated::List(list) => checker.borrow_repeated(list)?,
                     Repeated::Range { start, end } => {
@@ -484,25 +606,33 @@ impl<'a> Checker<'a> {
                     }
                 };
                 checker.temporaries.clear();
+                let mut next_pass = read_by_block(body);
+                next_pass.remove(name.as_str());
                 checker.check_loop(false, |_| Ok(()), |checker| {
                     let var = checker.define(name, item.clone(), true);
                     checker.state.held.insert(var, loans.clone());
-                    checker.check_statements(body)
-                })
+                    checker.check_statements(body, Some(next_pass.clone()))
+                })?;
+                checker.repeated.truncate(outer_repeated);
+                checker.end_borrows(Point::After);
+                Ok(())
             })?,
             Statement::Match { value, branches, otherwise, .. } => {
-                self.in_scope(|checker| checker.check_match(value, branches, otherwise.as_deref()))?;
+                self.in_scope(|checker| {
+                    checker.check_match(value, branches, otherwise.as_deref())?;
+                    checker.end_borrows(Point::After);
+                    Ok(())
+                })?;
             }
             Statement::Break { .. } | Statement::Continue { .. } => {
                 let Some(outer_scopes) = self.loops.last().map(|around| around.outer_scopes) else { return Ok(()) };
+                let point = if matches!(stmt, Statement::Break { .. }) { Point::AfterBreak } else { Point::AfterContinue };
+                self.end_borrows(point);
                 let ended = self.scopes[outer_scopes..].concat();
                 self.end_variables(&ended)?;
                 let state = std::mem::replace(&mut self.state, State::unreachable());
                 let around = self.loops.last_mut().expect("checked above");
-                let target = match stmt {
-                    Statement::Break { .. } => &mut around.after_break,
-                    _ => &mut around.after_continue,
-                };
+                let target = if point == Point::AfterBreak { &mut around.after_break } else { &mut around.after_continue };
                 *target = std::mem::take(target).join(state);
             }
             Statement::Return { value, span } => {
@@ -552,6 +682,7 @@ impl<'a> Checker<'a> {
         let loans = self.borrow(list, false, list.span)?;
         let borrower = self.define(TEMPORARY, Type::borrowed(ty.clone(), false), true);
         self.state.held.insert(borrower, loans.clone());
+        self.repeated.push(borrower);
 
         let item_loans = match without_reference(ty) {
             Type::Soochi(inner) => self.loans_of_part(inner, &loans),
@@ -571,9 +702,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_match(&mut self, value: &Expr, branches: &[Branch], otherwise: Option<&[Statement]>) -> Check {
+    fn check_match(&mut self, value: &Expr, branches: &'a [Branch], otherwise: Option<&'a [Statement]>) -> Check {
         let program = self.program;
-        let enum_name = program.type_of(value).declared_name().unwrap_or_default();
+        let enum_name = program.type_of(value).name_for_methods().unwrap_or_default();
         let fields = |branch: &Branch| program.choice_fields(enum_name, &branch.choice);
         let is_lent = |branch: &Branch| branch.names.iter().zip(fields(branch)).any(|(_, (_, ty))| ty.lent().is_reference());
         let loans = if branches.iter().any(is_lent) {
@@ -595,7 +726,7 @@ impl<'a> Checker<'a> {
                     let var = checker.define(name, ty.lent(), true);
                     checker.state.held.insert(var, held);
                 }
-                checker.check_statements(&branch.body)
+                checker.check_statements(&branch.body, None)
             })?;
             after = after.join(std::mem::take(&mut self.state));
         }
@@ -613,11 +744,12 @@ impl<'a> Checker<'a> {
             self.check_nothing_local_escapes()?;
         }
         let Some(value) = value else { return Ok(()) };
-        if let ExprKind::Identifier(name) = &value.kind {
-            // Every other variable ends here, and its borrows with it.
-            let returned = self.find(name);
-            self.state.held.retain(|&var, _| Some(var) == returned);
-        }
+        // Everything that the value does not need ends here.
+        let mut needed = Names::new();
+        add_expr(value, &mut needed);
+        let repeated = std::mem::take(&mut self.repeated);
+        self.end_borrows_except(|_, name| needed.contains(name));
+        self.repeated = repeated;
         let return_type = self.return_type.clone();
         let loans = self.take_as(value, &return_type, false)?;
         if self.in_function {
@@ -832,7 +964,13 @@ impl<'a> Checker<'a> {
             | ExprKind::StringLiteral(_)
             | ExprKind::BoolLiteral(_) => Ok(Loans::new()),
             ExprKind::Identifier(name) => {
-                let Some(var) = self.find(name) else { return Ok(Loans::new()) };
+                let Some(var) = self.find(name) else {
+                    // A constant stays where it is.
+                    return match program.type_of(expr) {
+                        ty if is_copied(ty) || *ty == Type::Sutra => Ok(Loans::new()),
+                        _ => Err(BorrowError::MoveOutOfPart { name: name.clone(), span: expr.span }),
+                    };
+                };
                 self.take_variable(var, program.type_of(expr), expr.span)
             }
             ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
@@ -842,7 +980,7 @@ impl<'a> Checker<'a> {
                 }
                 let ty = program.type_of(expr);
                 if !is_copied(ty) && *ty != Type::Sutra && (place.var.is_some() || place.behind_reference) {
-                    let name = place.var.map_or(TEMPORARY.to_string(), |var| self.name(var));
+                    let name = whole_name(expr).unwrap_or(TEMPORARY).to_string();
                     return Err(BorrowError::MoveOutOfPart { name, span: expr.span });
                 }
                 let mut loans = place.loans;
@@ -885,7 +1023,7 @@ impl<'a> Checker<'a> {
                 None => self.call_builtin(callee, args, expr.span),
             },
             ExprKind::MethodCall { target, method, args } => {
-                let Some(structure) = program.type_of(target).declared_name() else {
+                let Some(structure) = program.type_of(target).name_for_methods() else {
                     return Ok(Loans::new());
                 };
                 match program.method(structure, method) {
@@ -915,7 +1053,12 @@ impl<'a> Checker<'a> {
             return Err(BorrowError::MoveWhileBorrowed { name: self.name(var), span });
         }
         self.state.moved.insert(var, span);
-        Ok(self.state.held.remove(&var).unwrap_or_default())
+        let mut loans = self.state.held.remove(&var).unwrap_or_default();
+        if self.in_function && self.scopes[1].contains(&var) && matches!(ty, Type::MutReference(_)) {
+            // What is stored through its new owner still reaches the caller.
+            loans.insert(Loan { var, is_mut: true, outlives_var: true });
+        }
+        Ok(loans)
     }
 
     /// Takes several values that go into one.
@@ -938,15 +1081,7 @@ impl<'a> Checker<'a> {
                     self.change_part(var, loans, span)?;
                 }
             }
-            ("सूची_सृज", [size, item]) => {
-                self.look_at(size)?;
-                if *self.program.type_of(item) == Type::Sutra {
-                    self.look_at(item)?;
-                } else {
-                    self.take(item)?;
-                }
-            }
-            // The others only look at their arguments.
+            // The others only look at their arguments, or copy them.
             _ => {
                 for arg in args {
                     self.look_at(arg)?;
@@ -1093,6 +1228,7 @@ mod tests {
     मान विकार्य क = १०।
     मान ख = ऋण क।
     मान ग = चलऋण क।
+    मुद्रय(ख)।
 इति
 "#;
         let tokens = Lexer::new(code).tokenize().unwrap();

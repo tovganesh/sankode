@@ -5,7 +5,7 @@
 //! any type is declared. Instead this follows every value through the whole
 //! program, from where it is made to each place it can reach.
 
-use sankode_core::ast::*;
+use sankode_core::{ast::*, integer_range};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,11 +77,12 @@ fn literal_kind(expr: &Expr) -> Kind {
 /// The kind a built-in function returns, or `None` for the program's own.
 pub fn builtin_kind(name: &str) -> Option<Kind> {
     Some(match name {
-        "अंशाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम" | "संख्या_पाठ" => Kind::Float,
+        "अंशाङ्क" | "घाताङ्क" | "वर्गमूल" | "लॉग" | "रेलू" | "महत्तम" | "न्यूनतम" | "संख्या_पाठ" | "अंश३२" | "अंश६४" => Kind::Float,
         "पूर्णाङ्क" | "सूची_दैर्घ्यम्" | "सूत्र_दैर्घ्यम्" => Kind::Int,
         "संचिका_विद्यते" => Kind::Bool,
         "मुद्रय" | "सूची_सृज" | "सूची_संयोजय" | "सूची_संयोग" | "सूत्र_विभाजय" | "सूत्र_अंश" | "सूत्र_वर्ण" | "सूत्र_रूप"
         | "संचिका_पठ" | "संचिका_लिख" | "संचिका_लेख" => Kind::Any,
+        _ if integer_range(name).is_some() => Kind::Int,
         _ => return None,
     })
 }

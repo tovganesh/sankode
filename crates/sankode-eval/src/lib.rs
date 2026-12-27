@@ -3,11 +3,12 @@ mod constants;
 pub use constants::{constant_values, ConstantError};
 
 use sankode_core::{
-    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, BinaryOp, ConstantDecl, EnumDecl, Expr, ExprKind, FunctionDecl, Program,
+    format_f64_devanagari, format_f64_devanagari_decimals, format_i64_devanagari, integer_range, BinaryOp, ConstantDecl, EnumDecl, Expr, ExprKind, FunctionDecl, Program,
     Repeated, Statement, StructDecl, TopLevelItem, TypeAnnotation, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use thiserror::Error;
 
@@ -45,11 +46,18 @@ pub enum Value {
     Bool(bool),
     Struct {
         name: String,
-        fields: Rc<RefCell<HashMap<String, Value>>>,
+        fields: Rc<RefCell<Nested<HashMap<String, Value>>>>,
     },
-    List(Rc<RefCell<Vec<Value>>>),
+    List(Rc<RefCell<Nested<Vec<Value>>>>),
     Choice(Rc<Choice>),
     Unit,
+}
+
+impl Value {
+    /// Whether this is a list, structure or choice, which can hold other values.
+    pub fn holds_values(&self) -> bool {
+        matches!(self, Value::List(_) | Value::Struct { .. } | Value::Choice(_))
+    }
 }
 
 /// A choice of an enum with its values, which never change.
@@ -71,12 +79,106 @@ impl Drop for Choice {
     }
 }
 
+/// What a list or a structure holds. It can contain others to any depth, and is
+/// freed with enough stack for that.
+#[derive(Debug, PartialEq)]
+pub struct Nested<T: Default>(T);
+
+impl<T: Default> Nested<T> {
+    fn shared(contents: T) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Nested(contents)))
+    }
+}
+
+impl<T: Default> Deref for Nested<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Default> DerefMut for Nested<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Default> Drop for Nested<T> {
+    fn drop(&mut self) {
+        let contents = std::mem::take(&mut self.0);
+        with_enough_stack(|| drop(contents));
+    }
+}
+
 /// Runs one step of a recursion through nested values.
 fn with_enough_stack<T>(step: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(128 * 1024, STACK_GROWTH, step)
 }
 
+/// Converts a number to the number type `name`, or returns `None` if there is no
+/// such type.
+fn convert(name: &str, value: &Value) -> Option<Result<Value, RuntimeError>> {
+    if let Some((low, high)) = integer_range(name) {
+        return Some(match value {
+            Value::Integer(n) if (low..=high).contains(n) => Ok(Value::Integer(*n)),
+            Value::Integer(n) => Err(RuntimeError::IntegerOverflow(format!(
+                "'{}' '{}' प्रकारे न माति (does not fit)",
+                format_i64_devanagari(*n),
+                name
+            ))),
+            _ => Err(RuntimeError::TypeMismatch("पूर्ण६४ अपेक्षितम्".to_string())),
+        });
+    }
+    if name != "अंश३२" && name != "अंश६४" {
+        return None;
+    }
+    Some(match value {
+        Value::Float(f) if name == "अंश३२" => Ok(Value::Float(f64::from(*f as f32))),
+        Value::Float(f) => Ok(Value::Float(*f)),
+        _ => Err(RuntimeError::TypeMismatch("अंश६४ अपेक्षितम्".to_string())),
+    })
+}
+
+/// The lists and structures being copied, from the innermost outwards.
+struct Around<'a> {
+    place: *const (),
+    next: Option<&'a Around<'a>>,
+}
+
 impl Value {
+    /// A copy that shares no list and no structure with this value, which is
+    /// inside of what `outer` names.
+    fn copied(&self, outer: Option<&Around>) -> Result<Value, RuntimeError> {
+        let enter = |place| {
+            let mut around = outer;
+            while let Some(Around { place: other, next }) = around {
+                if *other == place {
+                    return Err(RuntimeError::TypeMismatch(
+                        "स्वयं धारयन्ती सूची न प्रतिलिप्यते (A list that contains itself cannot be copied)".to_string(),
+                    ));
+                }
+                around = *next;
+            }
+            Ok(Around { place, next: outer })
+        };
+        match self {
+            Value::List(list) => {
+                let around = enter(Rc::as_ptr(list).cast())?;
+                let items = with_enough_stack(|| list.borrow().iter().map(|item| item.copied(Some(&around))).collect::<Result<_, _>>())?;
+                Ok(Value::List(Nested::shared(items)))
+            }
+            Value::Struct { name, fields } => {
+                let around = enter(Rc::as_ptr(fields).cast())?;
+                let copy = |(name, value): (&String, &Value)| Ok((name.clone(), value.copied(Some(&around))?));
+                let fields = with_enough_stack(|| fields.borrow().iter().map(copy).collect::<Result<_, RuntimeError>>())?;
+                Ok(Value::Struct { name: name.clone(), fields: Nested::shared(fields) })
+            }
+            // Nothing can change a choice, so it can be shared.
+            other => Ok(other.clone()),
+        }
+    }
+
     pub fn display_devanagari(&self) -> String {
         let mut text = String::new();
         self.write_to(&mut text);
@@ -85,6 +187,13 @@ impl Value {
 
     /// Writes into one text, so that deeply nested values are not copied at every level.
     fn write_to(&self, text: &mut String) {
+        match self {
+            Value::List(_) | Value::Struct { .. } | Value::Choice(_) => with_enough_stack(|| self.write_nested(text)),
+            _ => self.write_nested(text),
+        }
+    }
+
+    fn write_nested(&self, text: &mut String) {
         match self {
             Value::Integer(n) => text.push_str(&format_i64_devanagari(*n)),
             Value::Float(f) => text.push_str(&format_f64_devanagari(*f)),
@@ -107,9 +216,9 @@ impl Value {
                 text.push(']');
             }
             Value::Choice(choice) if choice.values.is_empty() => text.push_str(&choice.name),
-            Value::Choice(choice) => with_enough_stack(|| {
+            Value::Choice(choice) => {
                 write_fields(&choice.name, choice.values.iter().map(|(name, value)| (name, value)), text);
-            }),
+            }
             Value::Unit => text.push_str("रिक्त"),
         }
     }
@@ -284,7 +393,7 @@ impl Interpreter {
     /// Calculates the constants that were loaded since the last time.
     pub fn define_constants(&mut self) -> Result<(), RuntimeError> {
         let loaded = std::mem::take(&mut self.constants);
-        for (name, value) in constants::calculate(&loaded.iter().collect::<Vec<_>>(), &self.constant_values)? {
+        for (name, value) in constants::calculate(&loaded.iter().collect::<Vec<_>>(), &self.constant_values, &self.enums)? {
             self.global_env.borrow_mut().define(name.clone(), value.clone(), false);
             self.constant_values.insert(name, value);
         }
@@ -440,14 +549,7 @@ impl Interpreter {
                 else_branch,
                 ..
             } => {
-                let cond_val = self.eval_expr(condition, env.clone())?;
-                let is_truthy = match cond_val {
-                    Value::Bool(b) => b,
-                    Value::Integer(n) => n != 0,
-                    _ => false,
-                };
-
-                if is_truthy {
+                if self.eval_condition(condition, env.clone())? {
                     self.execute_block(then_branch, &env)
                 } else if let Some(else_stmts) = else_branch {
                     self.execute_block(else_stmts, &env)
@@ -456,17 +558,7 @@ impl Interpreter {
                 }
             }
             Statement::While { condition, body, .. } => {
-                loop {
-                    let cond_val = self.eval_expr(condition, env.clone())?;
-                    let is_truthy = match cond_val {
-                        Value::Bool(b) => b,
-                        Value::Integer(n) => n != 0,
-                        _ => false,
-                    };
-                    if !is_truthy {
-                        break;
-                    }
-
+                while self.eval_condition(condition, env.clone())? {
                     // Otherwise the statements in the body are counted.
                     if body.is_empty() {
                         self.count_step()?;
@@ -649,9 +741,8 @@ impl Interpreter {
                         Value::Integer(n) if n >= 0 => n as usize,
                         _ => return Err(RuntimeError::TypeMismatch("आकारः पूर्ण६४ भवेत्".to_string())),
                     };
-                    let initial_val = evaluated_args[1].clone();
-                    let list = vec![initial_val; size];
-                    return Ok(Value::List(Rc::new(RefCell::new(list))));
+                    let list = (0..size).map(|_| evaluated_args[1].copied(None)).collect::<Result<_, _>>()?;
+                    return Ok(Value::List(Nested::shared(list)));
                 } else if callee == "सूची_दैर्घ्यम्" {
                     if evaluated_args.len() != 1 {
                         return Err(RuntimeError::TypeMismatch("सूची_दैर्घ्यम् एकं तर्कम् अपेक्षते".to_string()));
@@ -851,7 +942,7 @@ impl Interpreter {
                             } else {
                                 s.split(delim.as_str()).map(|part| Value::String(part.to_string())).collect()
                             };
-                            return Ok(Value::List(Rc::new(RefCell::new(items))));
+                            return Ok(Value::List(Nested::shared(items)));
                         }
                         _ => return Err(RuntimeError::TypeMismatch("सूत्रद्वयम् अपेक्षितम्".to_string())),
                     }
@@ -902,6 +993,12 @@ impl Interpreter {
                     }
                 }
 
+                if let [value] = &evaluated_args[..] {
+                    if let Some(result) = convert(callee, value) {
+                        return result;
+                    }
+                }
+
                 if let Some(func) = self.functions.get(callee).cloned() {
                     let func_env = Rc::new(RefCell::new(Env::with_parent(self.global_env.clone())));
                     self.execute_function(&func, evaluated_args, func_env)
@@ -931,7 +1028,11 @@ impl Interpreter {
                 let struct_name = match &target_val {
                     Value::Struct { name, .. } => name.clone(),
                     Value::Choice(choice) => choice.enum_name.clone(),
-                    _ => {
+                    Value::Integer(_) => "पूर्ण६४".to_string(),
+                    Value::Float(_) => "अंश६४".to_string(),
+                    Value::String(_) => "सूत्र".to_string(),
+                    Value::Bool(_) => "द्वैध".to_string(),
+                    Value::List(_) | Value::Unit => {
                         return Err(RuntimeError::TypeMismatch(
                             "विधानक्रिया संरचनायाः उपरि एव प्रयुज्यते (Method call requires struct target)".to_string(),
                         ));
@@ -961,7 +1062,7 @@ impl Interpreter {
                 for elem in elements {
                     list.push(self.eval_expr(elem, env.clone())?);
                 }
-                Ok(Value::List(Rc::new(RefCell::new(list))))
+                Ok(Value::List(Nested::shared(list)))
             }
             ExprKind::Index { target, index } => {
                 let target_val = self.eval_expr(target, env.clone())?;
@@ -1007,7 +1108,7 @@ impl Interpreter {
                 }
                 Ok(Value::Struct {
                     name: name.clone(),
-                    fields: Rc::new(RefCell::new(field_values)),
+                    fields: Nested::shared(field_values),
                 })
             }
             ExprKind::Choice { enum_name, choice, fields } => {
@@ -1032,6 +1133,13 @@ impl Interpreter {
                 }
                 Ok(Value::Choice(Rc::new(Choice { enum_name: enum_name.clone(), name: choice.clone(), values })))
             }
+        }
+    }
+
+    fn eval_condition(&mut self, expr: &Expr, env: Rc<RefCell<Env>>) -> Result<bool, RuntimeError> {
+        match self.eval_expr(expr, env)? {
+            Value::Bool(b) => Ok(b),
+            _ => Err(RuntimeError::TypeMismatch("द्वैधम् अपेक्षितम् (Expected a boolean)".to_string())),
         }
     }
 
