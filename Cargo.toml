@@ -13,6 +13,7 @@ members = [
     "crates/sanskript",
     "crates/sankode-studio",
     "crates/sankode-codegen",
+    "crates/sankode-dialect",
 ]
 
 [workspace.package]

@@ -654,6 +654,49 @@ Features:
 - **Deep Diagnostics**: Inspect the live Token stream and AST tree for any program.
 - **Phonetic Transliteration**: Type `kriya mukhya() |` and see it transform into `क्रिया मुख्य() ।` in real time.
 
+### 10.4 उपभाषा (A Dialect for Your Project)
+
+This is an experiment. Sankode can learn the statements that you repeat, and give them a
+short name that you choose:
+
+```bash
+# Look for statements that recur in the programs of a folder, and name them
+sankode learn my_project
+
+# The same, and use the new forms in the programs
+sankode learn --rewrite my_project
+
+# Print a program in plain Sankode again
+sankode plain my_project/program.सङ्
+```
+
+The forms are kept in the file `परियोजना.उपभाषा` in that folder. You can also write them
+yourself:
+
+```sankode
+रूप पुनः(वारः)
+    प्रत्येक सू मध्ये ०..वारः
+        अन्तर्भागः।
+    इति
+इति
+```
+
+A program in the folder can then use the form like a statement of the language. The block
+goes where the form says `अन्तर्भागः।`. Without that line, a use ends with `।`:
+
+```sankode
+क्रिया मुख्य() -> रिक्त
+    पुनः ३
+        मुद्रय("नमस्ते")।
+    इति
+इति
+```
+
+A form becomes plain Sankode before the type and ownership checks, so it cannot avoid them.
+Its own variables, like `सू` here, never meet those of your program. Studio, Sanskript and
+the interactive shell do not know dialects. The results so far are in
+[Experiment 1](experiments/1-dialect-forms.md).
+
 ---
 
 ## ११. व्यावहारिक-उदाहरणानि (Practical Examples)

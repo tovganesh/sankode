@@ -112,6 +112,9 @@ cargo run -p sanskript -- examples/गणना_लिपि.सङ्स्क�
 # Launch the Sanskript interactive REPL
 cargo run -p sanskript
 
+# Learn short forms for statements that recur in a folder (an experiment, see the tutorial)
+./target/release/sankode learn --list examples
+
 # Launch the Sankode Studio IDE (वेधशाला) in your browser
 cargo run -p sankode-studio
 # OR via CLI, from any folder: sankode studio
@@ -160,13 +163,15 @@ sankode/
 │   ├── sankode-borrowck/   # Simplified ownership (move) & borrow checker
 │   ├── sankode-codegen/    # Native backend: generates C and invokes a C compiler
 │   ├── sankode-eval/       # Execution engine & tree-walk runtime
-│   ├── sankode-cli/        # Sankode CLI (`run`, `build`, `check`, `repl`, `studio`)
+│   ├── sankode-dialect/    # Learns forms from programs & translates them back (experiment)
+│   ├── sankode-cli/        # Sankode CLI (`run`, `build`, `check`, `learn`, `plain`, `repl`, `studio`)
 │   ├── sankode-ime/        # Phonetic transliteration engine (Roman to Devanagari)
 │   ├── sanskript/           # Python-inspired dynamic scripting runtime & REPL
 │   └── sankode-studio/     # Browser-based editor & local server
 ├── docs/
 │   ├── TUTORIAL.md             # Complete language tutorial & feature reference
-│   └── implementation_plan.md  # Original design plan (includes features not implemented)
+│   ├── implementation_plan.md  # Original design plan (includes features not implemented)
+│   └── experiments/            # Results of language experiments
 ├── paper/                      # Technical report (LaTeX source and PDF)
 └── examples/
     ├── नमस्ते_जगत्.सङ्     # Hello World

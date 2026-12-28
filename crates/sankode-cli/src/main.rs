@@ -1,3 +1,5 @@
+mod dialect;
+
 use clap::{Parser as ClapParser, Subcommand};
 use colored::Colorize;
 use sankode_borrowck::check_ownership;
@@ -62,6 +64,23 @@ enum Commands {
         #[arg(value_name = "FILE")]
         path: PathBuf,
     },
+    /// Look for statements that recur, and offer them as forms for the dialect of the project
+    Learn {
+        /// The folder of the project
+        #[arg(value_name = "FOLDER", default_value = ".")]
+        folder: PathBuf,
+        /// Use the forms in the programs of the folder too
+        #[arg(long)]
+        rewrite: bool,
+        /// Only show the forms, without asking or changing anything
+        #[arg(long, conflicts_with = "rewrite")]
+        list: bool,
+    },
+    /// Print a program in plain Sankode, without the forms of the dialect
+    Plain {
+        #[arg(value_name = "FILE")]
+        path: PathBuf,
+    },
     /// Launch the interactive REPL (सङ्वादकम्)
     Repl,
     /// Launch the Sankode Studio IDE (सङ्कोड वेधशाला)
@@ -89,6 +108,8 @@ fn main() {
         Some(Commands::Check { path }) => check_file(&path),
         Some(Commands::Tokens { path }) => print_tokens(&path),
         Some(Commands::Parse { path }) => print_ast(&path),
+        Some(Commands::Learn { folder, rewrite, list }) => dialect::learn(&folder, rewrite, list),
+        Some(Commands::Plain { path }) => dialect::plain(&path),
         Some(Commands::Repl) => run_repl(),
         Some(Commands::Studio { port, no_open }) => launch_studio(port, no_open),
         None => {
@@ -184,9 +205,9 @@ fn check_file(path: &PathBuf) {
     );
 }
 
-/// Reads a program and its modules, or ends with an error.
+/// Reads a program and its modules with the dialect of the project, or ends with an error.
 fn load_program(path: &Path) -> sankode_core::Program {
-    sankode_modules::load(path).unwrap_or_else(|e| {
+    sankode_modules::load_with_dialect(path).unwrap_or_else(|e| {
         eprintln!("{} {}", e.heading().red().bold(), e);
         std::process::exit(1);
     })
