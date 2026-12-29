@@ -8,11 +8,15 @@ mod names;
 
 use sankode_core::{Program, Span, TopLevelItem, TraitDecl, SOURCE_EXTENSION, Token};
 use sankode_lexer::{LexError, Lexer};
-use sankode_parser::{imports, ParseError, Parser};
+use sankode_parser::{imports, Dialect, DialectError, ParseError, Parser, Records};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
+
+/// The file in the folder of a program that holds the dialect of its project.
+pub const DIALECT_FILE: &str = "परियोजना.उपभाषा";
 
 #[derive(Error, Debug, PartialEq)]
 pub enum LoadError {
@@ -28,6 +32,10 @@ pub enum LoadError {
     UnreadableModule { file: String, reason: String, span: Span },
     #[error("मण्डलानि परस्परम् आयान्ति (Modules load each other): {} at {span}", names.join(" → "))]
     Cycle { names: Vec<String>, span: Span },
+    #[error("{0} ({DIALECT_FILE})")]
+    Dialect(DialectError),
+    #[error("उपभाषा-संचिका न पठ्यते (The file of the dialect cannot be read: {0}) ({DIALECT_FILE})")]
+    UnreadableDialect(String),
 }
 
 impl LoadError {
@@ -40,19 +48,78 @@ impl LoadError {
             LoadError::ModuleNotFound { .. } | LoadError::UnreadableModule { .. } | LoadError::Cycle { .. } => {
                 "आयातदोषः (Import error):"
             }
+            LoadError::Dialect(_) | LoadError::UnreadableDialect(_) => "उपभाषादोषः (Dialect error):",
         }
     }
 }
 
 /// Reads the program in the file at `path`, with its modules.
 pub fn load(path: &Path) -> Result<Program, LoadError> {
-    let source = std::fs::read_to_string(path).map_err(|e| LoadError::File(e.to_string()))?;
-    let mut loader = Loader::new(path.parent().unwrap_or(Path::new("")));
-    // A module cannot load the program that loads it.
-    if path.extension().is_some_and(|extension| extension == SOURCE_EXTENSION) {
-        loader.loading.extend(path.file_stem().map(|stem| normalized(&stem.to_string_lossy())));
+    let source = read_source(path)?;
+    Loader::for_file(path).read(&source)
+}
+
+/// Reads a program that may use the dialect of its project.
+pub fn load_with_dialect(path: &Path) -> Result<Program, LoadError> {
+    let source = read_source(path)?;
+    let dialect = read_dialect(path.parent().unwrap_or(Path::new("")))?;
+    Loader::for_file(path).with_dialect(Rc::new(dialect)).read(&source)
+}
+
+fn read_source(path: &Path) -> Result<String, LoadError> {
+    std::fs::read_to_string(path).map_err(|e| LoadError::File(e.to_string()))
+}
+
+/// Reads the dialect of the project in `folder`, which is empty without a file for it.
+pub fn read_dialect(folder: &Path) -> Result<Dialect, LoadError> {
+    match find_file(folder, DIALECT_FILE) {
+        Some(path) => {
+            let source = std::fs::read_to_string(path).map_err(|e| LoadError::UnreadableDialect(e.to_string()))?;
+            Dialect::read(&source).map_err(LoadError::Dialect)
+        }
+        None => Ok(Dialect::default()),
     }
-    loader.read(&source)
+}
+
+/// Finds a file by name. Systems differ in how they write some letters, so this
+/// compares normalized names.
+pub fn find_file(folder: &Path, name: &str) -> Option<PathBuf> {
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let wanted = normalized(name);
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).find(|path| {
+        path.file_name().is_some_and(|name| normalized(&name.to_string_lossy()) == wanted)
+    })
+}
+
+/// One file of a project, for tools that work on its text.
+pub struct SourceFile {
+    pub source: String,
+    pub tokens: Vec<Token>,
+    pub records: Records,
+    /// The constants, enums and modules that the file uses by name.
+    pub fixed_names: HashSet<String>,
+}
+
+/// Reads `source` as the content of the file at `path`, whose modules must load.
+pub fn read_source_file(path: &Path, source: &str, dialect: Rc<Dialect>) -> Result<SourceFile, LoadError> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let tokens = Lexer::new(source).tokenize()?;
+    let mut loader = Loader::for_file(path).with_dialect(dialect);
+    let mut fixed_names = HashSet::new();
+    for (name, span) in imports(&tokens) {
+        loader.load_module(&name, span, &mut Vec::new())?;
+        fixed_names.insert(name);
+    }
+    let mut parser = loader.parser(tokens.clone(), fixed_names.iter().cloned());
+    for item in parser.parse_program()?.items {
+        match item {
+            TopLevelItem::Enum(declared) => fixed_names.insert(declared.name),
+            TopLevelItem::Constant(constant) => fixed_names.insert(constant.name),
+            _ => false,
+        };
+    }
+    Ok(SourceFile { source: source.to_string(), tokens, records: parser.into_records(), fixed_names })
 }
 
 /// What the parser must know of other text: enums by name, and whole traits.
@@ -93,6 +160,7 @@ pub struct Loader {
     /// What the text read so far has loaded and declared.
     imported: HashSet<String>,
     declared: Known,
+    dialect: Rc<Dialect>,
 }
 
 impl Loader {
@@ -102,7 +170,22 @@ impl Loader {
         if folder.as_os_str().is_empty() {
             folder.push(".");
         }
-        Loader { folder, modules: HashMap::new(), loading: Vec::new(), imported: HashSet::new(), declared: Known::default() }
+        Loader { folder, modules: HashMap::new(), loading: Vec::new(), imported: HashSet::new(), declared: Known::default(), dialect: Rc::default() }
+    }
+
+    /// Lets the program and its modules use the forms of a dialect.
+    pub fn with_dialect(mut self, dialect: Rc<Dialect>) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    fn for_file(path: &Path) -> Self {
+        let mut loader = Loader::new(path.parent().unwrap_or(Path::new("")));
+        // A module cannot load the program that loads it.
+        if path.extension().is_some_and(|extension| extension == SOURCE_EXTENSION) {
+            loader.loading.extend(path.file_stem().map(|stem| normalized(&stem.to_string_lossy())));
+        }
+        loader
     }
 
     /// Returns what `source` declares and does, after the modules it is the first to
@@ -130,7 +213,7 @@ impl Loader {
 
     /// A parser for text that uses these modules, which are loaded.
     fn parser(&self, tokens: Vec<Token>, modules: impl Iterator<Item = String> + Clone) -> Parser {
-        let parser = Parser::new(tokens).with_modules(modules.clone());
+        let parser = Parser::new(tokens).with_modules(modules.clone()).with_forms(self.dialect.clone());
         modules.fold(parser, |parser, name| self.modules[&name].tell(parser))
     }
 
@@ -167,13 +250,7 @@ impl Loader {
     fn read_file(&self, name: &str, span: Span) -> Result<String, LoadError> {
         let file = format!("{}.{}", name, SOURCE_EXTENSION);
         let folder = self.folder.display().to_string();
-        // Systems differ in how they write some letters, so compare normalized names.
-        let wanted = normalized(&file);
-        let entries = std::fs::read_dir(&self.folder).into_iter().flatten().flatten();
-        let found = entries.map(|entry| entry.path()).find(|path| {
-            path.file_name().is_some_and(|name| normalized(&name.to_string_lossy()) == wanted)
-        });
-        let Some(path) = found else { return Err(LoadError::ModuleNotFound { file, folder, span }) };
+        let Some(path) = find_file(&self.folder, &file) else { return Err(LoadError::ModuleNotFound { file, folder, span }) };
         std::fs::read_to_string(path).map_err(|e| LoadError::UnreadableModule { file, reason: e.to_string(), span })
     }
 }

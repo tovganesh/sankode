@@ -1,8 +1,13 @@
+mod forms;
+
+pub use forms::{names_in, Dialect, DialectError, Form, Records, Role, StatementAt, Use, BLOCK, FORM, REFUSED};
+
 use sankode_core::{
     BinaryOp, Branch, ChoiceDecl, ConstantDecl, EnumDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
     StructDecl, Token, TokenKind, TopLevelItem, TraitDecl, TraitMethod, TypeAnnotation, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq)]
@@ -41,6 +46,18 @@ pub enum ParseError {
     MethodWithoutSelf { name: String, span: Span },
     #[error("'{name}' इति नाम द्विः प्रयुक्तम् (The name is used twice) at {span}")]
     NamedTwice { name: String, span: Span },
+    #[error("रूपस्य नाम '{name}' अन्यस्मै न प्रयोज्यम् (The name of a form cannot be given to anything else) at {span}")]
+    FormNameTaken { name: String, span: Span },
+    #[error("रूपे '{name}' तर्काः अपेक्षिताः (Arguments the form needs): {expected}, किन्तु प्राप्ताः (but got): {found} at {span}")]
+    FormArguments { name: String, expected: usize, found: usize, span: Span },
+    #[error("'{param}' इत्यस्मै नाम एव देयम् (The argument for '{param}' must be a name) at {span}")]
+    FormNeedsName { param: String, span: Span },
+    #[error("रूपे एकतः पञ्च यावत् तर्काः भवन्ति (A form has one to five arguments) at {0}")]
+    FormParameterCount(Span),
+    #[error("तर्कः '{param}' रूपे न प्रयुक्तः (The form does not use its argument) at {span}")]
+    FormParameterUnused { param: String, span: Span },
+    #[error("'{BLOCK}' रूपे एकवारम् एव लिख्यते (allowed only once in a form) at {0}")]
+    BlockTwice(Span),
 }
 
 /// Stands between the variable of a प्रत्येक and what it goes through. It has a
@@ -109,6 +126,7 @@ pub struct Parser {
     is_module: bool,
     /// Traits that are declared elsewhere.
     traits: HashMap<String, TraitDecl>,
+    forms: forms::State,
 }
 
 impl Parser {
@@ -123,7 +141,19 @@ impl Parser {
             modules: HashSet::new(),
             is_module: false,
             traits: HashMap::new(),
+            forms: forms::State::default(),
         }
+    }
+
+    /// Lets the file use the forms of a dialect.
+    pub fn with_forms(mut self, dialect: Rc<Dialect>) -> Self {
+        self.forms.dialect = dialect;
+        self
+    }
+
+    /// Where the statements and the uses of forms are in the file that was parsed.
+    pub fn into_records(self) -> Records {
+        self.forms.records
     }
 
     /// Lets the file use these modules. Their enums go to `with_enums`, with the
@@ -200,6 +230,8 @@ impl Parser {
             }
         }
 
+        self.prepare_forms()?;
+
         self.parse_imports()?;
         while !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
@@ -241,14 +273,17 @@ impl Parser {
                     if self.is_module && !self.check(&TokenKind::Ayata) {
                         return Err(ParseError::StatementInModule(span));
                     }
-                    let stmt = self.parse_statement()?;
-                    if let Statement::VarDecl { name, span, .. } = &stmt {
-                        if constants.contains(name) {
-                            return Err(ParseError::ConstantNameTaken { name: name.clone(), span: *span });
+                    let mut stmts = Vec::new();
+                    self.parse_into(&mut stmts)?;
+                    for stmt in stmts {
+                        if let Statement::VarDecl { name, span, .. } = &stmt {
+                            if constants.contains(name) {
+                                return Err(ParseError::ConstantNameTaken { name: name.clone(), span: *span });
+                            }
+                            variables.insert(name.clone());
                         }
-                        variables.insert(name.clone());
+                        items.push(TopLevelItem::Statement(stmt));
                     }
-                    items.push(TopLevelItem::Statement(stmt));
                 }
             }
         }
@@ -502,7 +537,7 @@ impl Parser {
     /// Reads statements and the इति after them.
     fn parse_function_body(&mut self, function: &mut FunctionDecl) -> Result<(), ParseError> {
         while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-            function.body.push(self.parse_statement()?);
+            self.parse_into(&mut function.body)?;
         }
         let end = self.consume(TokenKind::Iti, "इति (End of block)")?.span;
         function.span = function.span.merge(end);
@@ -666,7 +701,7 @@ impl Parser {
         if self.modules.contains(name) {
             return Err(ParseError::ModuleNameTaken { name: name.to_string(), span });
         }
-        Ok(())
+        self.require_no_form(name, span)
     }
 
     fn require_free(&self, name: &str, span: Span) -> Result<(), ParseError> {
@@ -697,7 +732,7 @@ impl Parser {
             let names = if self.check(&TokenKind::LParen) { self.parse_branch_names()? } else { Vec::new() };
             let mut body = Vec::new();
             while !self.at_branch() && !matches!(self.peek_kind(), TokenKind::Anyatha | TokenKind::Iti | TokenKind::Eof) {
-                body.push(self.parse_statement()?);
+                self.parse_into(&mut body)?;
             }
             branches.push(Branch { choice, names, body, span });
         }
@@ -714,7 +749,7 @@ impl Parser {
             self.advance();
             let mut body = Vec::new();
             while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-                body.push(self.parse_statement()?);
+                self.parse_into(&mut body)?;
             }
             otherwise = Some(body);
         }
@@ -776,7 +811,7 @@ impl Parser {
         let mut body = Vec::new();
         self.loop_depth += 1;
         while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-            body.push(self.parse_statement()?);
+            self.parse_into(&mut body)?;
         }
         self.loop_depth -= 1;
         let end = self.consume(TokenKind::Iti, "इति")?.span;
@@ -814,7 +849,7 @@ impl Parser {
                         self.peek_kind(),
                         TokenKind::AnyathaYadi | TokenKind::Anyatha | TokenKind::Iti | TokenKind::Eof
                     ) {
-                        body.push(self.parse_statement()?);
+                        self.parse_into(&mut body)?;
                     }
                     branches.push((start, condition, body));
                 }
@@ -824,7 +859,7 @@ impl Parser {
                     self.advance();
                     let mut else_stmts = Vec::new();
                     while !self.check(&TokenKind::Iti) && !self.check(&TokenKind::Eof) {
-                        else_stmts.push(self.parse_statement()?);
+                        self.parse_into(&mut else_stmts)?;
                     }
                     else_branch = Some(else_stmts);
                 }

@@ -1,0 +1,16 @@
+[package]
+name = "sankode-dialect"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Learns the forms of a Sankode dialect from programs, and translates them back"
+
+[dependencies]
+sankode-core = { path = "../sankode-core" }
+sankode-lexer = { path = "../sankode-lexer" }
+sankode-modules = { path = "../sankode-modules" }
+sankode-parser = { path = "../sankode-parser" }
+
+[dev-dependencies]
+sankode-eval = { path = "../sankode-eval" }

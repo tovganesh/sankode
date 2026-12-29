@@ -343,3 +343,51 @@ fn a_session_remembers_its_traits() {
         assert_eq!(block.inherited[0].name, inherited);
     }
 }
+
+const REPEAT: &str = "रूप पुनः(वारः)\n प्रत्येक सू मध्ये ०..वारः अन्तर्भागः। इति\nइति";
+
+/// Runs `मुख्यम्.सङ्` with a dialect in its folder.
+fn run_in_dialect(dialect: &str, files: &[(&str, &str)]) -> Result<String, String> {
+    let folder = Folder::with(files);
+    std::fs::write(folder.0.join(sankode_modules::DIALECT_FILE), dialect).unwrap();
+    let main = folder.0.join("मुख्यम्.सङ्");
+    let program = sankode_modules::load_with_dialect(&main).map_err(|e| format!("{} {}", e.heading(), e))?;
+    let typed = TypeChecker::new().check(&program).map_err(|e| e.to_string())?;
+    check_ownership(&typed).map_err(|e| e.to_string())?;
+    run_program(&program)
+}
+
+#[test]
+fn a_dialect_applies_to_the_program_and_its_modules() {
+    let module = "क्रिया लिख(क: पूर्ण६४) -> रिक्त\n पुनः क मुद्रय(\"ॐ\")। इति\nइति";
+    let main = main_with("आयात गणितम्।", "पुनः २ गणितम्.लिख(१)। इति");
+    assert_eq!(run_in_dialect(REPEAT, &[("गणितम्", module), ("मुख्यम्", &main)]).unwrap(), "ॐ\nॐ");
+    // Only programs that ask for the dialect get it.
+    assert_fails(run(&[("गणितम्", module), ("मुख्यम्", &main)]), &["Danda"]);
+}
+
+#[test]
+fn what_a_form_becomes_is_checked() {
+    let text = "रूप योग(लक्ष्यम्, कः)\n मान लक्ष्यम् = कः * २।\nइति";
+    let main = main_with("", "मान स = \"क\"।\nयोग र, स।");
+    assert_fails(run_in_dialect(text, &[("मुख्यम्", &main)]), &["Type mismatch", "4:8"]);
+
+    let text = "रूप नय(कः)\n मान ग = कः।\n मुद्रय(ग)।\nइति";
+    let main = main_with("", "मान स = [१]।\nनय स।\nनय स।");
+    assert_fails(run_in_dialect(text, &[("मुख्यम्", &main)]), &["Use after move", "5:4", "4:4"]);
+}
+
+#[test]
+fn a_value_can_be_moved_by_two_uses_in_a_row() {
+    let text = "रूप नय(नवम्, कः)\n मान नवम् = कः।\nइति";
+    let main = main_with("", "मान क = [१]।\nनय ख, क।\nनय ग, ख।\nमुद्रय(ग)।");
+    assert_eq!(run_in_dialect(text, &[("मुख्यम्", &main)]).unwrap(), "[१]");
+}
+
+#[test]
+fn a_mistake_in_the_dialect_names_its_file() {
+    assert_fails(
+        run_in_dialect("रूप क(ख)\nइति", &[("मुख्यम्", &main_with("", ""))]),
+        &["Dialect error", "2:1", "परियोजना.उपभाषा"],
+    );
+}

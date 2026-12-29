@@ -12,6 +12,9 @@ pub struct Span {
     pub column: usize,
     /// The module whose file this is in, or `None` in the file of the program.
     pub module: Option<&'static str>,
+    /// The form of the dialect that this comes from. The rest is the place of its use,
+    /// but `start` and `end` only tell the parts of all uses apart.
+    pub form: Option<&'static str>,
 }
 
 impl Span {
@@ -22,6 +25,7 @@ impl Span {
             line,
             column,
             module: None,
+            form: None,
         }
     }
 
@@ -36,6 +40,7 @@ impl Span {
                 other.column
             },
             module: self.module,
+            form: self.form.or(other.form),
         }
     }
 }
@@ -45,6 +50,10 @@ impl fmt::Display for Span {
         if let Some(module) = self.module {
             write!(f, "{}.{}:", module, SOURCE_EXTENSION)?;
         }
-        write!(f, "{}:{}", self.line, self.column)
+        write!(f, "{}:{}", self.line, self.column)?;
+        if let Some(form) = self.form {
+            write!(f, " ('{}')", form)?;
+        }
+        Ok(())
     }
 }
