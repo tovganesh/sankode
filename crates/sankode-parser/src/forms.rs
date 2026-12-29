@@ -3,8 +3,9 @@
 //! A use of a form is replaced by the text of the form while parsing, so everything
 //! that follows sees only plain Sankode.
 
+use crate::meanings::MEANING;
 use crate::{ParseError, Parser};
-use sankode_core::{Span, Statement, Token, TokenKind, BUILTIN_FUNCTIONS, BUILTIN_TYPES};
+use sankode_core::{Meaning, Origin, Span, Statement, Token, TokenKind, BUILTIN_FUNCTIONS, BUILTIN_TYPES};
 use sankode_lexer::{LexError, Lexer};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -27,6 +28,11 @@ pub struct Dialect {
     pub forms: Vec<Form>,
     /// Patterns that must not be proposed again. They have no names.
     pub refused: Vec<Form>,
+    pub meanings: Vec<Meaning>,
+    /// Meanings that must not be proposed again.
+    pub refused_meanings: Vec<Meaning>,
+    /// The modules that the meanings use.
+    pub imports: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,8 +185,11 @@ impl Dialect {
     /// Reads the file of a dialect.
     pub fn read(source: &str) -> Result<Dialect, DialectError> {
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-        let mut parser = Parser::new(Lexer::new(source).tokenize()?);
-        let mut dialect = Dialect { source: source.to_string(), ..Dialect::default() };
+        let tokens = Lexer::new(source).tokenize()?;
+        let imports = crate::imports(&tokens);
+        let mut parser = Parser::new(tokens).with_modules(imports.iter().map(|(name, _)| name.clone()));
+        parser.parse_imports()?;
+        let mut dialect = Dialect { source: source.to_string(), imports, ..Dialect::default() };
         while !parser.check(&TokenKind::Eof) {
             let start = parser.current().span;
             match parser.parse_name(FORM)?.as_str() {
@@ -193,10 +202,21 @@ impl Dialect {
                     }
                     dialect.forms.push(parser.parse_form(name, start, span)?);
                 }
+                MEANING => {
+                    let meaning = parser.parse_meaning()?;
+                    if dialect.meanings.iter().any(|other| other.is_for_the_same(&meaning)) {
+                        return Err(ParseError::MeaningTwice { head: meaning.head(), span: start }.into());
+                    }
+                    dialect.meanings.push(meaning);
+                }
+                REFUSED if parser.check(&TokenKind::Identifier(MEANING.to_string())) => {
+                    parser.advance();
+                    dialect.refused_meanings.push(parser.parse_meaning()?);
+                }
                 REFUSED => dialect.refused.push(parser.parse_form(String::new(), start, start)?),
                 other => {
                     let found = TokenKind::Identifier(other.to_string());
-                    return Err(ParseError::UnexpectedToken { expected: FORM.to_string(), found, span: start }.into());
+                    return Err(ParseError::UnexpectedToken { expected: format!("{} वा {}", FORM, MEANING), found, span: start }.into());
                 }
             }
         }
@@ -422,7 +442,7 @@ impl Parser {
             let position = (usize::MAX / 2) + self.forms.positions;
             out.push(Token { kind, span: Span { start: position, end: position, ..span } });
         };
-        let place = Span { form: Some(name), ..place };
+        let place = Span { origin: Some(Origin::Form(name)), ..place };
         for (token, role) in form.text.iter().zip(roles) {
             let word = name_of(token).filter(|_| *role != Role::Other);
             let find = |names: &[String]| word.and_then(|word| names.iter().position(|name| name == word));
@@ -449,7 +469,7 @@ impl Parser {
 }
 
 /// Whether an argument has an operator that is not in brackets of its own.
-fn needs_parentheses(arg: &[Token]) -> bool {
+pub fn needs_parentheses(arg: &[Token]) -> bool {
     let mut depth = 0;
     arg.iter().any(|token| {
         match token.kind {

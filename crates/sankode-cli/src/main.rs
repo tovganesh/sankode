@@ -6,9 +6,11 @@ use sankode_borrowck::check_ownership;
 use sankode_eval::Interpreter;
 use sankode_lexer::Lexer;
 use sankode_modules::Loader;
-use sankode_semantics::TypeChecker;
+use sankode_parser::Dialect;
+use sankode_semantics::{give_meanings, TypeChecker, TypeError};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(ClapParser)]
 #[command(name = "sankode")]
@@ -64,7 +66,8 @@ enum Commands {
         #[arg(value_name = "FILE")]
         path: PathBuf,
     },
-    /// Look for statements that recur, and offer them as forms for the dialect of the project
+    /// Look for statements that recur and corrections that you make again and again, and
+    /// offer them for the dialect of the project
     Learn {
         /// The folder of the project
         #[arg(value_name = "FOLDER", default_value = ".")]
@@ -72,9 +75,13 @@ enum Commands {
         /// Use the forms in the programs of the folder too
         #[arg(long)]
         rewrite: bool,
-        /// Only show the forms, without asking or changing anything
+        /// Only show what was found, without asking or changing anything
         #[arg(long, conflicts_with = "rewrite")]
         list: bool,
+        /// From now on, keep refused expressions and their corrections in the folder
+        /// .sankode of the project, on this computer only
+        #[arg(long, conflicts_with_all = ["rewrite", "list"])]
+        remember: bool,
     },
     /// Print a program in plain Sankode, without the forms of the dialect
     Plain {
@@ -108,7 +115,8 @@ fn main() {
         Some(Commands::Check { path }) => check_file(&path),
         Some(Commands::Tokens { path }) => print_tokens(&path),
         Some(Commands::Parse { path }) => print_ast(&path),
-        Some(Commands::Learn { folder, rewrite, list }) => dialect::learn(&folder, rewrite, list),
+        Some(Commands::Learn { folder, remember: true, .. }) => dialect::start_to_remember(&folder),
+        Some(Commands::Learn { folder, rewrite, list, .. }) => dialect::learn(&folder, rewrite, list),
         Some(Commands::Plain { path }) => dialect::plain(&path),
         Some(Commands::Repl) => run_repl(),
         Some(Commands::Studio { port, no_open }) => launch_studio(port, no_open),
@@ -206,7 +214,7 @@ fn check_file(path: &PathBuf) {
 }
 
 /// Reads a program and its modules with the dialect of the project, or ends with an error.
-fn load_program(path: &Path) -> sankode_core::Program {
+fn load_program(path: &Path) -> (sankode_core::Program, Rc<Dialect>) {
     sankode_modules::load_with_dialect(path).unwrap_or_else(|e| {
         eprintln!("{} {}", e.heading().red().bold(), e);
         std::process::exit(1);
@@ -214,21 +222,26 @@ fn load_program(path: &Path) -> sankode_core::Program {
 }
 
 fn load_and_verify(path: &PathBuf) -> sankode_core::Program {
-    let program = load_program(path);
-
-    let typed = match TypeChecker::new().check(&program) {
-        Ok(typed) => typed,
-        Err(e) => {
-            eprintln!("{} {}", "प्रकारदोषः (Type error):".red().bold(), e);
-            std::process::exit(1);
-        }
+    let (mut program, dialect) = load_program(path);
+    let end_with_type_error = |e: TypeError| -> ! {
+        eprintln!("{} {}", "प्रकारदोषः (Type error):".red().bold(), e);
+        std::process::exit(1);
     };
+
+    if let Err(stopped) = give_meanings(&mut program, &dialect.meanings) {
+        if let Some(refusal) = &stopped.refusal {
+            dialect::remember(path, &dialect, |memory, name, file| memory.refused(name, file, refusal));
+        }
+        end_with_type_error(stopped.error);
+    }
+    let typed = TypeChecker::new().check(&program).unwrap_or_else(|e| end_with_type_error(e));
 
     if let Err(e) = check_ownership(&typed) {
         eprintln!("{} {}", "स्वामित्वदोषः (Borrow error):".red().bold(), e);
         std::process::exit(1);
     }
 
+    dialect::remember(path, &dialect, |memory, name, file| memory.passed(name, file));
     program
 }
 
@@ -247,7 +260,7 @@ fn print_tokens(path: &PathBuf) {
 }
 
 fn print_ast(path: &PathBuf) {
-    let program = load_program(path);
+    let (program, _) = load_program(path);
     println!("{}", "=== वाक्यवृक्षः (AST) ===".green().bold());
     println!("{:#?}", program);
 }

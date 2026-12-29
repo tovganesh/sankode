@@ -1,6 +1,6 @@
 # Adaptive dialects in Sankode: design of two experiments
 
-Status: approved on 2026-12-28. Experiment 1 is built. Items marked **(call)** were chosen in this
+Status: approved on 2026-12-28. Both experiments are built. Items marked **(call)** were chosen in this
 design and not by the author of the language.
 
 ## Intent
@@ -173,6 +173,16 @@ times, `learn` proposes the correction as the meaning:
 You wrote  बिन्दु + बिन्दु  and changed it to  क.योगः(ऋण ख)  ३ times.
 Should  +  mean this for two  बिन्दु ? (y / n / x = never)
 ```
+
+*Changed while building:*
+
+- A meaning is one expression. Longer text goes into a function of a module, which the
+  dialect names with `आयात` at its start.
+- A call in the refused expression must still run exactly once. If a meaning would change
+  that, the user is asked to give the result a name first.
+- Constants cannot use meanings, because they are calculated before the type check.
+- With a whole number wanted, `५ * २.५` is `१२` for the second user of the measurement and
+  not `१०`, because dropping the fraction of the result seemed more natural.
 
 The user can also write a meaning in the dialect file by hand. The folder `.sankode/` has
 its own ignore file, so the record is not committed by accident.

@@ -2,10 +2,11 @@
 
 use colored::Colorize;
 use sankode_core::{TokenKind, SOURCE_EXTENSION};
-use sankode_dialect::{places, rewrite, without, Proposal, RewriteError};
+use sankode_dialect::{name_of_file, places, rewrite, without, Lesson, Memory, Proposal, RewriteError, MEMORY_FOLDER};
 use sankode_lexer::Lexer;
 use sankode_modules::{find_file, read_dialect, read_source_file, LoadError, SourceFile, DIALECT_FILE};
 use sankode_parser::{Dialect, Form, FORM, REFUSED};
+use sankode_semantics::give_meanings;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,6 +28,65 @@ pub fn plain(path: &Path) {
     let dialect = Rc::new(read_dialect(path.parent().unwrap_or(Path::new(""))).unwrap_or_else(|e| end_with(e)));
     let file = read_source_file(path, &source, dialect.clone()).unwrap_or_else(|e| end_with(e));
     print!("{}", sankode_dialect::plain(&file, &dialect));
+    note_meanings(path);
+}
+
+/// Says where a program uses meanings, which `plain` leaves as they are.
+fn note_meanings(path: &Path) {
+    let Ok((mut program, dialect)) = sankode_modules::load_with_dialect(path) else { return };
+    let places = give_meanings(&mut program, &dialect.meanings).unwrap_or_default();
+    let places: Vec<String> = places.iter().filter(|place| place.module.is_none()).map(|place| place.to_string()).collect();
+    if !places.is_empty() {
+        let places = places.join(", ");
+        eprintln!("{} उपभाषायाः अर्थाः न अनूदिताः (Meanings of the dialect are not translated): {}", "सूचना (Note):".yellow(), places);
+    }
+}
+
+/// Gives a program that was just checked to the memory of its project, if there is one.
+pub fn remember(path: &Path, dialect: &Rc<Dialect>, tell: impl FnOnce(&mut Memory, &str, &SourceFile)) {
+    let Some(mut memory) = Memory::open(path.parent().unwrap_or(Path::new(""))) else { return };
+    let Ok(source) = std::fs::read_to_string(path) else { return };
+    let Ok(file) = read_source_file(path, &source, dialect.clone()) else { return };
+    tell(&mut memory, &name_of_file(path), &file);
+    if let Err(e) = memory.save() {
+        eprintln!("{} {}: {}", "सूचना (Note):".yellow(), MEMORY_FOLDER, e);
+    }
+}
+
+pub fn start_to_remember(folder: &Path) {
+    Memory::start(folder).unwrap_or_else(|e| end_with_file_error(&folder.join(MEMORY_FOLDER), e));
+    println!(
+        "{} शोधनानि अस्मिन् एव सङ्गणके स्मर्यन्ते (Refused expressions and their corrections are kept in {}, on this computer only. Delete that folder to stop.)",
+        "✓".green().bold(),
+        folder.join(MEMORY_FOLDER).display()
+    );
+}
+
+/// Offers corrections as meanings. Returns false at the end of the input.
+fn learn_meanings(project: &mut Project, only_list: bool) -> bool {
+    let Some(memory) = Memory::open(&project.folder) else { return true };
+    let mut lessons: Vec<Lesson> = memory.lessons(&project.dialect);
+    while !lessons.is_empty() {
+        let lesson = lessons.remove(0);
+        println!("\nYou wrote  {}  and changed it to  {}", lesson.wrote, lesson.changed);
+        println!("  {} times in this way:\n  {}\n    {}", lesson.times, lesson.head, lesson.text);
+        if only_list {
+            continue;
+        }
+        match ask("अयम् अर्थः भवतु? (Should Sankode take it to mean this? y / n = not now / x = never): ").as_deref() {
+            Some("y") => project.save(lesson.add_to(&project.dialect, "")),
+            Some(NEVER) => project.save(lesson.add_to(&project.dialect, &format!("{} ", REFUSED))),
+            Some(_) => {}
+            None => {
+                println!();
+                return false;
+            }
+        }
+        // An expression has only one meaning.
+        let left = memory.lessons(&project.dialect);
+        lessons.retain(|lesson| left.contains(lesson));
+    }
+    true
 }
 
 struct Project {
@@ -87,6 +147,9 @@ impl Project {
 
 pub fn learn(folder: &Path, use_forms: bool, only_list: bool) {
     let mut project = Project::read(folder);
+    if !learn_meanings(&mut project, only_list) {
+        return;
+    }
     let proposals = sankode_dialect::learn(&project.files, &project.dialect);
     if proposals.is_empty() {
         println!("नवः आवर्तः न लब्धः (Nothing new recurs in {} files)", project.files.len());

@@ -163,7 +163,7 @@ sankode/
 │   ├── sankode-borrowck/   # Simplified ownership (move) & borrow checker
 │   ├── sankode-codegen/    # Native backend: generates C and invokes a C compiler
 │   ├── sankode-eval/       # Execution engine & tree-walk runtime
-│   ├── sankode-dialect/    # Learns forms from programs & translates them back (experiment)
+│   ├── sankode-dialect/    # Learns forms from programs & meanings from corrections (experiment)
 │   ├── sankode-cli/        # Sankode CLI (`run`, `build`, `check`, `learn`, `plain`, `repl`, `studio`)
 │   ├── sankode-ime/        # Phonetic transliteration engine (Roman to Devanagari)
 │   ├── sanskript/           # Python-inspired dynamic scripting runtime & REPL

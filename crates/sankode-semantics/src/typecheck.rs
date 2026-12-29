@@ -1,5 +1,6 @@
+use crate::meanings::refused_parts;
 use crate::types::Type;
-use sankode_core::{BUILTIN_TYPES, BUILTIN_TYPES_WITH_METHODS, 
+use sankode_core::{BUILTIN_TYPES, BUILTIN_TYPES_WITH_METHODS, Origin, Sign,
     BinaryOp, Branch, ConstantDecl, Expr, ExprKind, FunctionDecl, ImplBlock, Program, Repeated, Span, Statement, TopLevelItem,
     TraitDecl, TypeAnnotation, UnaryOp,
 };
@@ -61,6 +62,20 @@ pub enum TypeError {
     UnnamedElements { element: String, span: Span },
     #[error("{0}")]
     Constant(#[from] ConstantError),
+    #[error("'अर्थ {sign}' इत्यनेन क्रिया सकृद् एव न चलेत्, अतः तस्याः फलाय पूर्वं नाम देयम् (With this meaning a call in the expression may not run exactly once; give it a name first) at {span}")]
+    MeaningRepeats { sign: String, span: Span },
+}
+
+/// An expression that the checker refused, and that a dialect can give a meaning to.
+#[derive(Debug)]
+pub struct Refusal {
+    pub sign: Sign,
+    /// The types of the parts that the parameters of a meaning stand for.
+    pub types: Vec<Type>,
+    pub span: Span,
+    pub parts: Vec<Span>,
+    /// Only to be compared, because the expression may be gone.
+    pub(crate) place: *const Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +145,11 @@ pub struct TypeChecker {
     scopes: Vec<HashMap<String, VarInfo>>,
     current_return_type: Type,
     types: HashMap<*const Expr, Type>,
+    /// The refused expression behind the error that ended the check.
+    pub(crate) refusal: Option<Refusal>,
+    /// Where expressions begin that a meaning has replaced as a whole. The program can
+    /// still use them as conditions, which is not the doing of the meaning.
+    pub(crate) replaced: HashSet<usize>,
 }
 
 /// Whether a value of type `ty` can contain a reference. A सूची of unnamed type
@@ -549,7 +569,20 @@ impl TypeChecker {
             scopes: vec![HashMap::new()],
             current_return_type: Type::Rikta,
             types: HashMap::new(),
+            refusal: None,
+            replaced: HashSet::new(),
         }
+    }
+
+    /// Keeps which expression is behind the error that follows. The text of a
+    /// meaning cannot use other meanings.
+    fn refuse(&mut self, expr: &Expr, sign: Sign, types: Vec<Type>) {
+        let is_of_program = sign == Sign::Condition && self.replaced.contains(&expr.span.start);
+        if matches!(expr.span.origin, Some(Origin::Meaning(_))) && !is_of_program {
+            return;
+        }
+        let parts = refused_parts(expr, &sign).into_iter().map(|part| part.span).collect();
+        self.refusal = Some(Refusal { sign, types, span: expr.span, parts, place: expr });
     }
 
     /// Checks the program and returns it with its types, for later passes.
@@ -567,7 +600,7 @@ impl TypeChecker {
         })
     }
 
-    fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
+    pub(crate) fn annotated_type(&self, ann: &TypeAnnotation) -> Type {
         annotated_type(ann, &self.enums, &self.traits)
     }
 
@@ -1026,13 +1059,17 @@ impl TypeChecker {
     }
 
     fn expect_boolean(&mut self, expr: &Expr) -> Result<(), TypeError> {
-        match referent(self.check_expr(expr)?) {
+        let ty = self.check_expr(expr)?;
+        match referent(ty.clone()) {
             Type::Dvaidha | Type::Unknown => Ok(()),
-            found => Err(TypeError::Mismatch {
-                expected: "द्वैध (Boolean)".to_string(),
-                found: found.to_string(),
-                span: expr.span,
-            }),
+            found => {
+                self.refuse(expr, Sign::Condition, vec![ty]);
+                Err(TypeError::Mismatch {
+                    expected: "द्वैध (Boolean)".to_string(),
+                    found: found.to_string(),
+                    span: expr.span,
+                })
+            }
         }
     }
 
@@ -1436,6 +1473,7 @@ impl TypeChecker {
                         } else if *op == BinaryOp::Add && (l_ty == Type::Sutra || r_ty == Type::Sutra) {
                             Ok(Type::Sutra)
                         } else {
+                            self.refuse(expr, Sign::Operator(*op), vec![l_ty.clone(), r_ty.clone()]);
                             Err(TypeError::Mismatch {
                                 expected: format!("समाना संख्या (Compatible numbers), किन्तु '{}' एवं '{}'", l_ty, r_ty),
                                 found: format!("{} {:?}", l_ty, op),
@@ -1449,6 +1487,7 @@ impl TypeChecker {
                         if !has_values(&l) && !has_values(&r) && (self.accepts(&l, &r) || self.accepts(&r, &l)) {
                             Ok(Type::Dvaidha)
                         } else {
+                            self.refuse(expr, Sign::Operator(*op), vec![l_ty.clone(), r_ty.clone()]);
                             Err(TypeError::Mismatch {
                                 expected: format!("समानप्रकारौ (Matching types), किन्तु '{}' एवं '{}'", l_ty, r_ty),
                                 found: format!("{} == {}", l_ty, r_ty),
@@ -1460,6 +1499,7 @@ impl TypeChecker {
                         if same_numbers || l_ty == Type::Unknown || r_ty == Type::Unknown {
                             Ok(Type::Dvaidha)
                         } else {
+                            self.refuse(expr, Sign::Operator(*op), vec![l_ty.clone(), r_ty.clone()]);
                             Err(TypeError::Mismatch {
                                 expected: "तुलनीया संख्या (Comparable numbers)".to_string(),
                                 found: format!("{} एवं {}", l_ty, r_ty),
@@ -1582,11 +1622,19 @@ impl TypeChecker {
                 args,
             } => {
                 let target_ty = self.check_expr(target)?;
-                let struct_name = target_ty.name_for_methods().map(str::to_string).ok_or_else(|| TypeError::Mismatch {
-                    expected: "संरचना (Struct)".to_string(),
-                    found: target_ty.to_string(),
-                    span: expr.span,
-                })?;
+                let Some(struct_name) = target_ty.name_for_methods().map(str::to_string) else {
+                    let error = TypeError::Mismatch {
+                        expected: "संरचना (Struct)".to_string(),
+                        found: target_ty.to_string(),
+                        span: expr.span,
+                    };
+                    let mut types = vec![target_ty];
+                    for arg in args {
+                        types.push(self.check_expr(arg)?);
+                    }
+                    self.refuse(expr, Sign::Method(method.clone()), types);
+                    return Err(error);
+                };
 
                 let sig = self
                     .methods
