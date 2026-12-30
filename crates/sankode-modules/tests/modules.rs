@@ -351,7 +351,7 @@ fn run_in_dialect(dialect: &str, files: &[(&str, &str)]) -> Result<String, Strin
     let folder = Folder::with(files);
     std::fs::write(folder.0.join(sankode_modules::DIALECT_FILE), dialect).unwrap();
     let main = folder.0.join("मुख्यम्.सङ्");
-    let program = sankode_modules::load_with_dialect(&main).map_err(|e| format!("{} {}", e.heading(), e))?;
+    let (program, _) = sankode_modules::load_with_dialect(&main).map_err(|e| format!("{} {}", e.heading(), e))?;
     let typed = TypeChecker::new().check(&program).map_err(|e| e.to_string())?;
     check_ownership(&typed).map_err(|e| e.to_string())?;
     run_program(&program)

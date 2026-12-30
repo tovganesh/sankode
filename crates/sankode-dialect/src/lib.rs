@@ -4,12 +4,14 @@
 mod layout;
 mod learn;
 mod matching;
+mod memory;
 mod plain;
 mod rewrite;
 mod scopes;
 
 pub use learn::{learn, Proposal};
 pub use matching::places;
+pub use memory::{name_of_file, Lesson, Memory, MEMORY_FOLDER};
 pub use plain::plain;
 pub use rewrite::{rewrite, RewriteError};
 

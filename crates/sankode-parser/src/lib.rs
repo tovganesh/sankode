@@ -1,6 +1,8 @@
 mod forms;
+mod meanings;
 
-pub use forms::{names_in, Dialect, DialectError, Form, Records, Role, StatementAt, Use, BLOCK, FORM, REFUSED};
+pub use forms::{names_in, needs_parentheses, Dialect, DialectError, Form, Records, Role, StatementAt, Use, BLOCK, FORM, REFUSED};
+pub use meanings::MEANING;
 
 use sankode_core::{
     BinaryOp, Branch, ChoiceDecl, ConstantDecl, EnumDecl, Expr, ExprKind, FieldDecl, FunctionDecl, ImplBlock, Param, Program, Repeated, Span, Statement,
@@ -58,6 +60,10 @@ pub enum ParseError {
     FormParameterUnused { param: String, span: Span },
     #[error("'{BLOCK}' रूपे एकवारम् एव लिख्यते (allowed only once in a form) at {0}")]
     BlockTwice(Span),
+    #[error("अर्थे '{name}' अज्ञातम् (A meaning can only use its own names, and constants of modules): '{name}' at {span}")]
+    MeaningUsesOther { name: String, span: Span },
+    #[error("'{head}' इत्यस्य अर्थः पूर्वमेव दत्तः (This already has a meaning) at {span}")]
+    MeaningTwice { head: String, span: Span },
 }
 
 /// Stands between the variable of a प्रत्येक and what it goes through. It has a

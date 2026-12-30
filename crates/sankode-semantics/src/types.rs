@@ -92,6 +92,15 @@ impl Type {
         }
     }
 
+    /// The type for calculations with what this type holds or points to. Meanings are
+    /// given to such types.
+    pub fn value(&self) -> Type {
+        match self {
+            Type::Reference(inner) | Type::MutReference(inner) => inner.value(),
+            other => other.clone().widened(),
+        }
+    }
+
     /// The type of `ऋण` or `चलऋण` applied to a value of type `inner`. There is no
     /// reference to a reference: borrowing one gives a reference to its value.
     pub fn borrowed(inner: Type, is_mut: bool) -> Self {

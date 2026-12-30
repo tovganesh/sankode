@@ -11,6 +11,8 @@ sankode-core = { path = "../sankode-core" }
 sankode-lexer = { path = "../sankode-lexer" }
 sankode-modules = { path = "../sankode-modules" }
 sankode-parser = { path = "../sankode-parser" }
+sankode-semantics = { path = "../sankode-semantics" }
 
 [dev-dependencies]
 sankode-eval = { path = "../sankode-eval" }
+sankode-borrowck = { path = "../sankode-borrowck" }

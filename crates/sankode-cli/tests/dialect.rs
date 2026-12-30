@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const DIALECT: &str = "परियोजना.उपभाषा";
 const MAIN: &str = "मुख्यम्.सङ्";
@@ -34,7 +34,7 @@ impl Drop for Folder {
     }
 }
 
-fn sankode(args: &[&str], path: &Path, input: &str) -> String {
+fn run(args: &[&str], path: &Path, input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sankode"))
         .args(args)
         .arg(path)
@@ -44,9 +44,20 @@ fn sankode(args: &[&str], path: &Path, input: &str) -> String {
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn sankode(args: &[&str], path: &Path, input: &str) -> String {
+    let output = run(args, path, input);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// What a command that must fail prints as errors, and as output.
+fn fail(args: &[&str], path: &Path) -> (String, String) {
+    let output = run(args, path, "");
+    assert!(!output.status.success());
+    (String::from_utf8(output.stderr).unwrap(), String::from_utf8(output.stdout).unwrap())
 }
 
 #[test]
@@ -100,4 +111,82 @@ fn line_ends_stay_as_they_were() {
     let text = folder.text(MAIN);
     assert!(text.starts_with('\u{feff}') && text.contains("लिख"));
     assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
+}
+
+const MEANINGS: &str = "आयात सहायः।\nअर्थ क: सूची[पूर्ण६४] + ख: सूची[पूर्ण६४] सहायः.योजय(ऋण क, ऋण ख) इति\n";
+const HELPER: &str = "क्रिया योजय(क: ऋण सूची[पूर्ण६४], ख: ऋण सूची[पूर्ण६४]) -> सूची[पूर्ण६४]
+    मान विकार्य फलम्: सूची[पूर्ण६४] = []।
+    प्रत्येक सं मध्ये क सूची_संयोजय(फलम्, सं)। इति
+    प्रत्येक सं मध्ये ख सूची_संयोजय(फलम्, सं)। इति
+    प्रति फलम्।
+इति\n";
+
+#[test]
+fn a_meaning_can_use_a_module_that_the_program_does_not_load() {
+    let folder = Folder::new("meaning", "क्रिया मुख्य() -> रिक्त\n    मुद्रय([१] + [२, ३])।\nइति\n");
+    let main = folder.0.join(MAIN);
+    let (error, _) = fail(&["check"], &main);
+    assert!(error.contains("Type error"), "{}", error);
+    std::fs::write(folder.0.join(DIALECT), MEANINGS).unwrap();
+    let (error, _) = fail(&["run"], &main);
+    assert!(error.contains("Dialect error") && error.contains(DIALECT), "{}", error);
+
+    std::fs::write(folder.0.join("सहायः.सङ्"), HELPER).unwrap();
+    assert_eq!(sankode(&["run"], &main, ""), "[१, २, ३]\n");
+    assert_eq!(sankode(&["run", "--native"], &main, "").replace('\r', ""), "[१, २, ३]\n");
+    // The module can still be checked on its own.
+    sankode(&["check"], &folder.0.join("सहायः.सङ्"), "");
+    let output = run(&["plain"], &main, "");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), folder.text(MAIN));
+    let note = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(note.contains("2:12") && note.contains("not translated"), "{}", note);
+}
+
+/// Writes the program, which must fail and then pass with the other text.
+fn correct(folder: &Folder, body: &str, wrong: &str, right: &str) {
+    let main = folder.0.join(MAIN);
+    let text = |part: &str| format!("क्रिया मुख्य() -> रिक्त\n{}\nइति\n", body.replace('@', part));
+    std::fs::write(&main, text(wrong)).unwrap();
+    // Checking the same mistake again does not count twice.
+    fail(&["check"], &main);
+    fail(&["run"], &main);
+    std::fs::write(&main, text(right)).unwrap();
+    sankode(&["check"], &main, "");
+}
+
+#[test]
+fn a_correction_made_three_times_becomes_a_meaning() {
+    let folder = Folder::new("remember", PROGRAM);
+    let body = "    मान गुणः = ४।\n    मान फलम् = @।\n    मुद्रय(फलम्)।";
+    correct(&folder, body, "गुणः * २.५", "अंशाङ्क(गुणः) * २.५");
+    assert!(!folder.0.join(".sankode").exists(), "remembering is off at first");
+
+    sankode(&["learn", "--remember"], &folder.0, "");
+    assert_eq!(folder.text(".sankode/.gitignore"), "*\n");
+    correct(&folder, body, "गुणः * २.५", "अंशाङ्क(गुणः) * २.५");
+    correct(&folder, body, "गुणः * ०.५", "अंशाङ्क( गुणः )*०.५");
+    assert!(!sankode(&["learn", "--list"], &folder.0, "").contains("अंशाङ्क"));
+    correct(&folder, "    मान सं = ३।\n    यदि @ > ५.०\n        मुद्रय(सं)।\n    इति", "सं * २.०", "अंशाङ्क(सं) * २.०");
+
+    let list = sankode(&["learn", "--list"], &folder.0, "");
+    assert!(list.contains("अंशाङ्क(वाम) * दक्षिण") && list.contains("3 times"), "{}", list);
+    assert!(!folder.0.join(DIALECT).exists());
+    sankode(&["learn"], &folder.0, "y\n");
+    assert!(folder.text(DIALECT).contains("अर्थ वाम: पूर्ण६४ * दक्षिण: अंश६४\n    अंशाङ्क(वाम) * दक्षिण\nइति\n"), "{}", folder.text(DIALECT));
+    std::fs::write(folder.0.join(MAIN), "क्रिया मुख्य() -> रिक्त\n    मुद्रय(५ * २.५)।\nइति\n").unwrap();
+    assert_eq!(sankode(&["run"], &folder.0.join(MAIN), ""), "१२.५०००\n");
+    assert!(!sankode(&["learn", "--list"], &folder.0, "").contains("अंशाङ्क"));
+}
+
+#[test]
+fn a_refused_meaning_is_not_offered_again() {
+    let folder = Folder::new("never", PROGRAM);
+    sankode(&["learn", "--remember"], &folder.0, "");
+    for _ in 0..3 {
+        correct(&folder, "    मान सं = ३।\n    यदि @\n        मुद्रय(सं)।\n    इति", "सं", "सं != ०");
+    }
+    let output = sankode(&["learn"], &folder.0, "x\n");
+    assert!(output.contains("मूल्यम् != ०"), "{}", output);
+    assert!(folder.text(DIALECT).contains("त्यक्तम् अर्थ यदि मूल्यम्: पूर्ण६४\n"), "{}", folder.text(DIALECT));
+    assert!(!sankode(&["learn", "--list"], &folder.0, "").contains("मूल्यम्"));
 }

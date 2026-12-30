@@ -34,6 +34,8 @@ pub enum LoadError {
     Cycle { names: Vec<String>, span: Span },
     #[error("{0} ({DIALECT_FILE})")]
     Dialect(DialectError),
+    #[error("{0} ({DIALECT_FILE})")]
+    DialectModule(Box<LoadError>),
     #[error("उपभाषा-संचिका न पठ्यते (The file of the dialect cannot be read: {0}) ({DIALECT_FILE})")]
     UnreadableDialect(String),
 }
@@ -48,7 +50,7 @@ impl LoadError {
             LoadError::ModuleNotFound { .. } | LoadError::UnreadableModule { .. } | LoadError::Cycle { .. } => {
                 "आयातदोषः (Import error):"
             }
-            LoadError::Dialect(_) | LoadError::UnreadableDialect(_) => "उपभाषादोषः (Dialect error):",
+            LoadError::Dialect(_) | LoadError::DialectModule(_) | LoadError::UnreadableDialect(_) => "उपभाषादोषः (Dialect error):",
         }
     }
 }
@@ -59,11 +61,13 @@ pub fn load(path: &Path) -> Result<Program, LoadError> {
     Loader::for_file(path).read(&source)
 }
 
-/// Reads a program that may use the dialect of its project.
-pub fn load_with_dialect(path: &Path) -> Result<Program, LoadError> {
+/// Reads a program that may use the dialect of its project, and returns that too. Forms
+/// are plain Sankode then. The meanings are for the type checker.
+pub fn load_with_dialect(path: &Path) -> Result<(Program, Rc<Dialect>), LoadError> {
     let source = read_source(path)?;
-    let dialect = read_dialect(path.parent().unwrap_or(Path::new("")))?;
-    Loader::for_file(path).with_dialect(Rc::new(dialect)).read(&source)
+    let dialect = Rc::new(read_dialect(path.parent().unwrap_or(Path::new("")))?);
+    let program = Loader::for_file(path).with_dialect(dialect.clone()).read(&source)?;
+    Ok((program, dialect))
 }
 
 fn read_source(path: &Path) -> Result<String, LoadError> {
@@ -99,6 +103,8 @@ pub struct SourceFile {
     pub records: Records,
     /// The constants, enums and modules that the file uses by name.
     pub fixed_names: HashSet<String>,
+    /// The modules that the file loads.
+    pub modules: HashSet<String>,
 }
 
 /// Reads `source` as the content of the file at `path`, whose modules must load.
@@ -111,6 +117,7 @@ pub fn read_source_file(path: &Path, source: &str, dialect: Rc<Dialect>) -> Resu
         loader.load_module(&name, span, &mut Vec::new())?;
         fixed_names.insert(name);
     }
+    let modules = fixed_names.clone();
     let mut parser = loader.parser(tokens.clone(), fixed_names.iter().cloned());
     for item in parser.parse_program()?.items {
         match item {
@@ -119,7 +126,7 @@ pub fn read_source_file(path: &Path, source: &str, dialect: Rc<Dialect>) -> Resu
             _ => false,
         };
     }
-    Ok(SourceFile { source: source.to_string(), tokens, records: parser.into_records(), fixed_names })
+    Ok(SourceFile { source: source.to_string(), tokens, records: parser.into_records(), fixed_names, modules })
 }
 
 /// What the parser must know of other text: enums by name, and whole traits.
@@ -200,6 +207,12 @@ impl Loader {
     fn read_on(&mut self, source: &str) -> Result<Program, LoadError> {
         let tokens = Lexer::new(source).tokenize()?;
         let mut items = Vec::new();
+        for (name, span) in &self.dialect.clone().imports {
+            // Such a module can be run on its own, and is then not a module.
+            if !self.loading.contains(name) {
+                self.load_module(name, *span, &mut items).map_err(|e| LoadError::DialectModule(Box::new(e)))?;
+            }
+        }
         for (name, span) in imports(&tokens) {
             self.load_module(&name, span, &mut items)?;
             self.imported.insert(name);
@@ -256,6 +269,6 @@ impl Loader {
 }
 
 /// The form in which the lexer gives names.
-fn normalized(name: &str) -> String {
+pub fn normalized(name: &str) -> String {
     name.nfkc().collect()
 }

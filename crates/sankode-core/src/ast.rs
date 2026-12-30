@@ -1,4 +1,5 @@
 use crate::span::Span;
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -308,4 +309,79 @@ pub enum BinaryOp {
 pub enum UnaryOp {
     Neg, // -
     Not, // नहि
+}
+
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Equal => "==",
+            BinaryOp::NotEqual => "!=",
+            BinaryOp::Less => "<",
+            BinaryOp::LessEq => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEq => ">=",
+            BinaryOp::And => "तथा",
+            BinaryOp::Or => "अथवा",
+        }
+    }
+}
+
+impl Expr {
+    /// The expressions that this one is made of, in the order they run.
+    pub fn children(&self) -> Vec<&Expr> {
+        match &self.kind {
+            ExprKind::DevanagariInteger(..)
+            | ExprKind::DevanagariFloat(..)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::Identifier(_) => Vec::new(),
+            ExprKind::Binary { left, op: _, right } => vec![left, right],
+            ExprKind::Unary { op: _, expr } | ExprKind::Borrow { is_mut: _, expr } => vec![expr],
+            ExprKind::Call { callee: _, args } => args.iter().collect(),
+            ExprKind::MethodCall { target, method: _, args } => std::iter::once(&**target).chain(args).collect(),
+            ExprKind::FieldAccess { target, field: _ } => vec![target],
+            ExprKind::StructInit { name: _, fields } | ExprKind::Choice { enum_name: _, choice: _, fields } => {
+                fields.iter().map(|(_, value)| value).collect()
+            }
+            ExprKind::ArrayLiteral(items) => items.iter().collect(),
+            ExprKind::Index { target, index } => vec![target, index],
+        }
+    }
+
+    /// The same as `children`, to change them.
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match &mut self.kind {
+            ExprKind::DevanagariInteger(..)
+            | ExprKind::DevanagariFloat(..)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::Identifier(_) => Vec::new(),
+            ExprKind::Binary { left, op: _, right } => vec![left, right],
+            ExprKind::Unary { op: _, expr } | ExprKind::Borrow { is_mut: _, expr } => vec![expr],
+            ExprKind::Call { callee: _, args } => args.iter_mut().collect(),
+            ExprKind::MethodCall { target, method: _, args } => std::iter::once(&mut **target).chain(args).collect(),
+            ExprKind::FieldAccess { target, field: _ } => vec![target],
+            ExprKind::StructInit { name: _, fields } | ExprKind::Choice { enum_name: _, choice: _, fields } => {
+                fields.iter_mut().map(|(_, value)| value).collect()
+            }
+            ExprKind::ArrayLiteral(items) => items.iter_mut().collect(),
+            ExprKind::Index { target, index } => vec![target, index],
+        }
+    }
+}
+
+impl fmt::Display for TypeAnnotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TypeAnnotation::Simple(name) => write!(f, "{}", name),
+            TypeAnnotation::Reference(inner) => write!(f, "ऋण {}", inner),
+            TypeAnnotation::MutReference(inner) => write!(f, "चलऋण {}", inner),
+            TypeAnnotation::List(inner) => write!(f, "सूची[{}]", inner),
+        }
+    }
 }

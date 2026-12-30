@@ -409,11 +409,13 @@ dependencies = [
 name = "sankode-dialect"
 version = "0.1.0"
 dependencies = [
+ "sankode-borrowck",
  "sankode-core",
  "sankode-eval",
  "sankode-lexer",
  "sankode-modules",
  "sankode-parser",
+ "sankode-semantics",
 ]
 
 [[package]]

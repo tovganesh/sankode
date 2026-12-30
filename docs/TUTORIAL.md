@@ -694,8 +694,58 @@ goes where the form says `अन्तर्भागः।`. Without that line,
 
 A form becomes plain Sankode before the type and ownership checks, so it cannot avoid them.
 Its own variables, like `सू` here, never meet those of your program. Studio, Sanskript and
-the interactive shell do not know dialects. The results so far are in
-[Experiment 1](experiments/1-dialect-forms.md).
+the interactive shell do not know dialects.
+
+A dialect can also give a meaning to some expressions that Sankode refuses. These are an
+operator between two types, a condition that is not `द्वैध`, and a method of a type that
+cannot have methods, such as a list:
+
+```sankode
+अर्थ क: पूर्ण६४ * ख: अंश६४
+    अंशाङ्क(क) * ख
+इति
+
+अर्थ यदि सं: पूर्ण६४
+    सं != ०
+इति
+
+अर्थ स: सूची[पूर्ण६४].अन्ते()
+    स[सूची_दैर्घ्यम्(स) - १]
+इति
+```
+
+Programs in the folder can now say:
+
+```sankode
+क्रिया मुख्य() -> रिक्त
+    मान अङ्काः = [४, ५]।
+    यदि अङ्काः.अन्ते()
+        मुद्रय(५ * २.५)।    ॥ १२.५००० ॥
+    इति
+इति
+```
+
+- A meaning is one expression in plain Sankode. For anything longer, write a function in a
+  module and put `आयात` with its name at the start of the dialect file.
+- What Sankode accepts without a dialect keeps its meaning, and the type and ownership checks
+  still run on the result.
+- **Another dialect may give the same text another meaning, without a warning.** `sankode plain`
+  does not translate meanings, and tells you where a program uses them.
+
+Sankode can learn meanings from your corrections. This is off until you ask for it:
+
+```bash
+# Keep refused expressions and what you change them to, in my_project/.sankode
+sankode learn --remember my_project
+
+# After the same correction was made three times, offer it as a meaning
+sankode learn my_project
+```
+
+The record stays on your computer and git ignores it. Delete the folder `.sankode` to stop.
+
+The results so far are in [Experiment 1](experiments/1-dialect-forms.md) about forms and
+[Experiment 2](experiments/2-diverging-meanings.md) about meanings.
 
 ---
 
