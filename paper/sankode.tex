@@ -18,7 +18,7 @@
 \newcommand{\dn}[1]{{\devfont #1}}
 \newcommand{\code}[1]{\texttt{#1}}
 % The commit used for the results.
-\newcommand{\sourcecommit}{2b2744b}
+\newcommand{\sourcecommit}{0af54c6}
 \DefineVerbatimEnvironment{sankodecode}{Verbatim}
   {formatcom=\devfont,fontsize=\small,frame=leftline,framesep=3mm,xleftmargin=4mm}
 
@@ -46,7 +46,8 @@ Python programs, and up to 2.3 times slower than hand written C. The interpreter
 native backend are tested against each other using a common set of programs, and the
 ownership checker is compared with a separate simulation on 12,000 random programs. It
 accepted none of the programs in which the simulation found an error, but rejected about
-12\% of the remaining ones. The present limitations are documented.
+12\% of the remaining ones. Two small experiments, in which the language adapts to the
+habits of its user, are also described. The present limitations are documented.
 The complete code is available under the MIT license
 (\url{https://github.com/tovganesh/sankode}).
 \end{abstract}
@@ -86,9 +87,11 @@ needed to take such a language from source text to a native binary, and to repor
 works and what does not.
 
 The ensuing Section describes the language. The implementation is described next,
-followed by a few illustrative examples, measurements, and a discussion of the current
-limitations. All of the results correspond to commit \code{\sourcecommit} (tag
-\code{arxiv-v2}) of the source repository. An earlier version of this report described the
+followed by a few illustrative examples, measurements, two experiments on adapting the
+language to its user, and a discussion of the current limitations. The results correspond to
+commit \code{\sourcecommit} of the source repository. The timings, the memory use and the
+comparison of the ownership checker were obtained at tag \code{arxiv-v2}, and the
+interpreter, the native backend and the ownership checker have not changed since. An earlier version of this report described the
 state at tag \code{arxiv-v1}, in which the ownership checker was not sound, native programs
 did not free memory, and six of the reserved words were not implemented.
 
@@ -189,7 +192,7 @@ are rejected at compile time, as \dn{सूत्र१} is used after its value
 
 \section{Implementation}
 
-Sankode is implemented as a set of twelve Rust crates, comprising about 17,400 lines of
+Sankode is implemented as a set of thirteen Rust crates, comprising about 21,200 lines of
 code including the tests. Figure~\ref{fig:arch} depicts the main components.
 
 \begin{figure}[ht]
@@ -392,7 +395,7 @@ access to a list were silently ignored in native code, and function arguments we
 from right to left when compiled using MSVC.
 
 These have since been corrected, and the programs that exposed them were the start of the
-present test suite. Out of a total of 357 tests, 93 compare the two backends: the printed
+present test suite. Out of a total of 407 tests, 93 compare the two backends: the printed
 output and the error message, if any, are required to match (except for the wording of file
 errors, which comes from the operating system). The native programs in these tests also
 check that no value is used after it is freed, and that everything has been freed at the end.
@@ -419,6 +422,124 @@ repository as yet.
 A loop that creates 200,000 lists of 100 elements each, with only one in use at a time,
 reaches a peak of about 4~MB in native code and 7~MB in the interpreter. In the version
 described earlier the native program reached 320~MB, as it did not free memory.
+
+\section{Experiments on Adaptive Dialects}
+\label{sec:dialects}
+
+A person who uses a language regularly develops habits, while the language itself remains the
+same. Two experiments were carried out to see what happens if the language is allowed to
+follow these habits. What it learns is kept in a readable file, the dialect
+(\dn{उपभाषा}) of a project, and nothing is added to it without the consent of the user.
+
+A dialect can have two kinds of entries. A \emph{form} (\dn{रूप}) is a short name for
+statements that recur. It is replaced by these statements before the program is checked, and
+hence a program that uses forms can always be translated back to plain Sankode. A
+\emph{meaning} (\dn{अर्थ}) is given to an expression that the type checker refuses, such as
+the product of an integer and a floating point number. The following dialect has one of each:
+
+\begin{sankodecode}
+रूप पुनः(वारः)
+    प्रत्येक सू मध्ये ०..वारः
+        अन्तर्भागः।
+    इति
+इति
+
+अर्थ क: पूर्ण६४ * ख: अंश६४
+    अंशाङ्क(क) * ख
+इति
+\end{sankodecode}
+
+\noindent
+With it, the following program prints \dn{१२.५०००} three times. The body of the block takes
+the place of \dn{अन्तर्भागः}:
+
+\begin{sankodecode}
+क्रिया मुख्य() -> रिक्त
+    पुनः ३
+        मुद्रय(५ * २.५)।
+    इति
+इति
+\end{sankodecode}
+
+Programs that are accepted without a dialect retain their meaning, and the type and ownership
+checks are carried out on the result in all cases. Forms are akin to macros, and meanings to
+operator overloading. What is of interest here is that they are proposed from the programs
+and corrections of the user, and what this does to the understanding between users.
+
+\subsection{Forms that translate back}
+
+Statements that occur in at least three places, and differ only in names and values, are
+proposed as forms. Table~\ref{tab:forms} lists the change in the size of the four largest
+example programs, counted in words and symbols without comments, when all of the proposals
+are accepted. After rewriting all of the examples in this manner, the output of each remained
+the same with both the interpreter and the native backend.
+
+\begin{table}[ht]
+\centering\small
+\caption{Reduction in the size of programs on using forms learnt from the program itself,
+without and with the size of the dialect file counted, and from the other three programs.}
+\label{tab:forms}
+\begin{tabular}{lrrrr}
+\toprule
+Program & Size & Own forms & Including dialect & Forms of others \\
+\midrule
+Bigram model & 1139 & 8.4\% & 4.3\% & 12.4\% \\
+Two layer network & 1534 & 24.3\% & 13.2\% & 8.7\% \\
+Complete language model & 1527 & 8.8\% & 4.6\% & 11.4\% \\
+Keyword based decision program & 2478 & 40.4\% & 29.9\% & 2.1\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The first three programs are variants of each other and share some forms. The last one is
+unrelated. It gains the most from its own forms, and very little from those of the others,
+which suggests that such habits are mostly local to a project. Much of the reduction comes
+from repeated output and setup, for some of which a person might have written a function.
+
+\subsection{Meanings that diverge}
+
+Two dialects were written for two imagined users, one who mostly calculates and another who
+mostly works with lists. Each has six meanings: three that conflict with those of the other
+user, one that is the same, and two that the other does not have. For instance, the product
+of an integer and a floating point number is a fraction for the first user, and a whole
+number for the second. Twelve short programs were written for each user, none of which are
+accepted by plain Sankode, and each user was then made to run the programs of the other.
+
+\begin{table}[ht]
+\centering\small
+\caption{Programs of one user when run with the dialect of the other, as the number of
+meanings in both dialects grows. The values are averages over all choices of that many
+meanings. The second column is the number of programs that work for their own writer.}
+\label{tab:meanings}
+\begin{tabular}{rrrrr}
+\toprule
+Meanings & Programs & Same result & Different result & Refused \\
+\midrule
+1 & 3.3 & 5\% & 6\% & 89\% \\
+2 & 6.9 & 10\% & 11\% & 79\% \\
+3 & 10.8 & 14\% & 16\% & 70\% \\
+4 & 14.9 & 19\% & 21\% & 60\% \\
+5 & 19.3 & 24\% & 25\% & 51\% \\
+6 & 24.0 & 29\% & 29\% & 42\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As seen from Table~\ref{tab:meanings}, most programs are refused when the dialects are
+small, which is the safe outcome. As the dialects grow, more programs of the other user are
+understood, but the number that are silently misunderstood grows at about the same rate. With
+all six meanings, 7 of the 24 programs give the same result, 7 give a different result
+without any warning, and 10 are refused. Four of the refused programs use a conflicting
+meaning, and were caught as the type of the result no longer fitted. Static types thus prevent
+some of the misunderstandings, but not all.
+
+A facility to learn meanings is also provided. When the user turns it on, refused expressions
+and what they are changed to are recorded on the same computer, and a correction that is made
+three times is proposed as a meaning. This has been tried only on written examples.
+
+These experiments show how the mechanism behaves, and not how people do. The percentages in
+Table~\ref{tab:meanings} follow from the dialects and programs that were written for the
+purpose, and a different mix of conflicting and common meanings would change them.
 
 \section{Limitations}
 
@@ -447,6 +568,11 @@ non-joiner are ignored everywhere within a name, whereas the Unicode standard gi
 specific guidance~\cite{uax31}. Strings are measured and indexed by code points, and hence a
 syllable such as \dn{क्षि} has a length of four.
 
+\textbf{Dialects are experimental.} They are not known to Sanskript and Sankode Studio.
+Meanings cannot be translated back to plain Sankode, and a program does not carry a note of
+the dialect it was written in. A reader with another dialect is therefore not warned if the
+same text has a different meaning.
+
 \textbf{No user study has been carried out.} Whether a language such as this in fact
 makes programming easier for those who read Devanagari is an open question. The keywords
 are Sanskrit words, some of which may be unfamiliar to speakers of modern Indian
@@ -461,10 +587,12 @@ source text to a native binary with a fairly small amount of code, and that the 
 \dn{इति} are workable replacements for the semicolon and the curly brace. The
 performance of the native programs is within a factor of about 2.3 of hand written C for the
 workloads considered, and the ownership checker, which was unsound in the version described earlier, now
-follows the control flow of the program. The immediate tasks are to track the borrows of
+follows the control flow of the program. The experiments with dialects indicate that a language
+can adapt to its user without giving up the static checks, though at the cost of silent
+differences between users once the meanings are allowed to diverge. The immediate tasks are to track the borrows of
 individual fields, and to use the ownership information to avoid reference counting where
-possible. A study with actual users would be needed to evaluate the usefulness of the language
-itself.
+possible. A study with actual users would be needed to evaluate the usefulness of the
+language itself, and of its dialects.
 
 The complete code is available at \url{https://github.com/tovganesh/sankode} under the
 MIT license. The author hopes that others interested in programming in Indian languages
@@ -475,7 +603,7 @@ will contribute towards its further development.
 The initial code was generated from the concept provided by the author using Antigravity
 (Google), an AI based development tool. A second generative AI tool (Claude, Anthropic) was used in reviewing the source code, in
 correcting and extending the language, the static checks and the native backend under the
-direction of the author, in writing the test programs and carrying out the measurements
+direction of the author, in writing the test programs and the dialects of Section~\ref{sec:dialects}, in carrying out the measurements
 reported here, and in drafting the text. The author takes full responsibility for the contents.
 
 \begin{thebibliography}{99}\small
